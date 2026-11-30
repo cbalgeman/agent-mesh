@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, TypedDict
 
 from agent_mesh.core.lock import acquire
+from agent_mesh.document_viewer import _local_component
 from agent_mesh.project_registry import LibraryProjectMember, ProjectRegistryError, RegisteredProject
 
 
@@ -295,12 +296,8 @@ def preview_root_authorization(
     requested = Path(path).expanduser()
     if not requested.is_absolute() or any(part in {"", ".", ".."} for part in requested.parts[1:]):
         raise DocumentLibraryError("Library root must be one explicit absolute directory path")
-    _reject_symlink_components(requested)
-    try:
-        resolved = requested.resolve(strict=True)
-        root_stat = resolved.stat(follow_symlinks=False)
-    except OSError as exc:
-        raise DocumentLibraryError(f"Library root is unavailable: {exc}") from exc
+    resolved = requested if requested.anchor != "//" else Path("/", *requested.parts[1:])
+    root_stat = _reject_symlink_components(resolved)
     if not stat.S_ISDIR(root_stat.st_mode):
         raise DocumentLibraryError("Library root must be a directory")
     expected_home = (home or account_home()).resolve(strict=True)
@@ -1323,11 +1320,8 @@ def open_document_path(
         part in {"", ".", ".."} for part in requested.parts[1:]
     ):
         raise DocumentLibraryError("Open document requires one explicit absolute file path")
-    _reject_symlink_components(requested, document_path=True)
-    try:
-        resolved = requested.resolve(strict=True)
-    except OSError as exc:
-        _raise_document_path_error(exc)
+    resolved = requested if requested.anchor != "//" else Path("/", *requested.parts[1:])
+    _reject_symlink_components(resolved, document_path=True)
     if resolved.suffix.casefold() not in SUPPORTED_SUFFIXES:
         raise DocumentLibraryError(
             "The v0.5 reader supports UTF-8 Markdown and plain-text files only"
@@ -4049,7 +4043,9 @@ def _open_beneath_fd(root_fd: int, relative: str, *, directory: bool) -> int:
             flags = os.O_RDONLY | nofollow
             if not final or directory:
                 flags |= directory_flag
-            next_fd = os.open(part, flags, dir_fd=current_fd)
+            else:
+                flags |= getattr(os, "O_NONBLOCK", 0)
+            next_fd = os.open(_local_component(part), flags, dir_fd=current_fd)
             os.close(current_fd)
             current_fd = next_fd
         return current_fd
@@ -4060,8 +4056,7 @@ def _open_beneath_fd(root_fd: int, relative: str, *, directory: bool) -> int:
 
 def _verify_root_binding(root_path: Path, root_fd: int, root: sqlite3.Row) -> None:
     try:
-        _reject_symlink_components(root_path)
-        path_stat = root_path.stat(follow_symlinks=False)
+        path_stat = _reject_symlink_components(root_path)
         pinned_stat = os.fstat(root_fd)
     except (DocumentLibraryError, OSError) as exc:
         raise RootIdentityChanged(f"authorized root identity changed: {exc}") from exc
@@ -4113,23 +4108,51 @@ def _raise_document_path_error(exc: OSError) -> None:
     raise DocumentLibraryError(f"The selected document path is unavailable: {exc}") from exc
 
 
-def _reject_symlink_components(path: Path, *, document_path: bool = False) -> None:
+def _reject_symlink_components(
+    path: Path, *, document_path: bool = False,
+) -> os.stat_result:
+    """Inspect exact local metadata with no ancestor lookup through a symlink."""
     absolute = path.expanduser().absolute()
     current = Path(absolute.anchor)
-    for part in absolute.parts[1:]:
-        current /= part
-        try:
-            item_stat = current.lstat()
-        except OSError as exc:
-            if document_path:
-                _raise_document_path_error(exc)
-            raise DocumentLibraryError(f"Library root is unavailable: {exc}") from exc
-        if stat.S_ISLNK(item_stat.st_mode):
-            if document_path:
-                raise DocumentLibraryError(
-                    f"The selected document path contains a symbolic link: {current}"
-                )
-            raise DocumentLibraryError(f"Library roots cannot contain symbolic links: {current}")
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    directory = getattr(os, "O_DIRECTORY", None)
+    if nofollow is None or directory is None or absolute.anchor not in {"/", "//"}:
+        raise DocumentLibraryError("Safe local Library access is unavailable on this platform")
+    # Prefer traversal without directory listing access. The read-only
+    # fallback is for platforms that expose neither search descriptor.
+    search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+    flags = search | directory | nofollow
+    parent_fd = None
+    try:
+        parent_fd = os.open("/", flags)
+        item_stat = os.fstat(parent_fd)
+        parts = absolute.parts[1:]
+        for index, part in enumerate(parts):
+            name = _local_component(part)
+            current /= name
+            item_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(item_stat.st_mode):
+                if document_path:
+                    raise DocumentLibraryError(
+                        f"The selected document path contains a symbolic link: {current}"
+                    )
+                raise DocumentLibraryError(f"Library roots cannot contain symbolic links: {current}")
+            if index < len(parts) - 1:
+                child_fd = os.open(name, flags, dir_fd=parent_fd)
+                previous_fd = parent_fd
+                parent_fd = child_fd
+                os.close(previous_fd)
+                opened = os.fstat(child_fd)
+                if (item_stat.st_dev, item_stat.st_ino) != (opened.st_dev, opened.st_ino):
+                    raise OSError("Local path changed during inspection")
+        return item_stat
+    except OSError as exc:
+        if document_path:
+            _raise_document_path_error(exc)
+        raise DocumentLibraryError(f"Library root is unavailable: {exc}") from exc
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 def _ensure_storage(authority_root: Path | None) -> Path:

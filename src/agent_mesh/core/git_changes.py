@@ -4,21 +4,40 @@ from __future__ import annotations
 
 import os
 import hashlib
+import re
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PureWindowsPath
-from typing import BinaryIO, Literal, cast
+from typing import BinaryIO, Literal
 
 from agent_mesh.core.decision_applicability import normalize_candidate_path
 
 GitChangeMode = Literal["pr", "staged", "worktree", "full"]
-GitSubcommand = Literal["diff", "ls-files", "merge-base", "rev-parse"]
+GitSubcommand = Literal["diff", "ls-files", "merge-base", "rev-parse", "cat-file"]
 
-_ALLOWED_GIT_SUBCOMMANDS = frozenset({"diff", "ls-files", "merge-base", "rev-parse"})
+_GIT_SUBCOMMANDS: dict[str, GitSubcommand] = {
+    "diff": "diff", "ls-files": "ls-files", "merge-base": "merge-base",
+    "rev-parse": "rev-parse", "cat-file": "cat-file",
+}
+_CAT_FILE_FORMAT = "--batch-check=%(objectname) %(objecttype)"
+_GIT_OPTIONS = {
+    "diff": (
+        "--", "--cached", "--find-copies", "--find-copies-harder", "--find-renames",
+        "--full-index", "--ita-invisible-in-index", "--ita-visible-in-index",
+        "--name-only", "--name-status", "--no-abbrev", "--no-ext-diff",
+        "--no-renames", "--no-textconv", "--raw", "-z",
+    ),
+    "ls-files": ("--", "--exclude-standard", "--others", "--stage", "--unmerged", "-v", "-z"),
+    "merge-base": (),
+    "rev-parse": ("--show-toplevel", "--verify", "HEAD"),
+    "cat-file": (_CAT_FILE_FORMAT,),
+}
+_OBJECT_ID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _MAX_GIT_ARGUMENTS = 64
 _MAX_GIT_ARGUMENT_BYTES = 4096
 
@@ -49,14 +68,10 @@ def read_bounded_git_tracked_paths(repo_root: Path) -> bytes:
 def read_bounded_git_diff_paths(repo_root: Path, *, base_ref: str) -> bytes:
     """Return local base-to-HEAD paths without accepting caller-controlled Git options."""
 
-    base = _validate_base(base_ref)
-    if base.startswith("-") or any(
-        ord(character) < 32 or ord(character) == 127 for character in base
-    ):
-        raise GitChangeRequestError(
-            "Git reference-scan base must not be option-like or control text"
-        )
     root = repo_root.resolve()
+    deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+    base = _resolve_commit(root, _validate_base(base_ref), label="base", deadline=deadline)
+    head = _resolve_commit(root, "HEAD", label="HEAD", deadline=deadline)
     return _run_git(
         root,
         [
@@ -67,10 +82,11 @@ def read_bounded_git_diff_paths(repo_root: Path, *, base_ref: str) -> bytes:
             "--no-textconv",
             "--name-only",
             "-z",
-            f"{base}..HEAD",
+            base,
+            head,
             "--",
         ],
-        deadline=time.monotonic() + GIT_TIMEOUT_SECONDS,
+        deadline=deadline,
     )
 
 
@@ -176,7 +192,7 @@ def collect_git_changes(
         base_oid = _resolve_commit(
             root,
             requested_base,
-            label=f"base {requested_base!r}",
+            label="base",
             deadline=deadline,
         )
         head_oid = _resolve_commit(root, "HEAD", label="HEAD", deadline=deadline)
@@ -445,14 +461,25 @@ def _run_git(
     argv: list[str],
     *,
     deadline: float | None = None,
+    revision: str | None = None,
 ) -> bytes:
     subcommand, arguments = _validated_git_invocation(argv)
+    if (subcommand == "cat-file") != (revision is not None):
+        raise GitChangeUnavailable("revision input requires the fixed Git object lookup")
     if deadline is None:
         deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
     if deadline <= time.monotonic():
         raise GitChangeUnavailable("Git decision check timed out")
     try:
-        process = _start_git_process(subcommand, arguments, root)
+        if revision is None:
+            process = _start_git_process(subcommand, arguments, root)
+        else:
+            # One bounded revision record is data on stdin. A file descriptor
+            # avoids a blocking pipe write before the deadline and stream drains.
+            with tempfile.TemporaryFile() as request:
+                request.write((_validate_base(revision) + "^{commit}\n").encode("utf-8"))
+                request.seek(0)
+                process = _start_git_process(subcommand, arguments, root, stdin=request)
     except FileNotFoundError as exc:
         raise GitChangeUnavailable("Git executable is unavailable") from exc
     except OSError as exc:
@@ -541,20 +568,25 @@ def _validated_git_invocation(argv: list[str]) -> tuple[GitSubcommand, tuple[str
     """Accept only Agent Mesh's closed Git command surface.
 
     The executable, global options, and subcommand are selected here rather
-    than accepted from a caller. Dynamic values remain individual argv
-    elements and cannot contain control text or exceed the bounded envelope.
+    than accepted from a caller. Only fixed argument tokens and complete
+    hexadecimal object IDs can be passed to Git as command-line arguments.
     """
 
     if (
         len(argv) < 3
         or argv[0] != "git"
         or argv[1] != "--no-optional-locks"
-        or argv[2] not in _ALLOWED_GIT_SUBCOMMANDS
     ):
+        raise GitChangeUnavailable("unsupported internal Git invocation")
+    subcommand = _GIT_SUBCOMMANDS.get(argv[2])
+    if subcommand is None:
         raise GitChangeUnavailable("unsupported internal Git invocation")
     raw_arguments = argv[3:]
     if len(raw_arguments) > _MAX_GIT_ARGUMENTS:
         raise GitChangeUnavailable("Git decision check exceeds its argument bound")
+    if subcommand == "cat-file" and raw_arguments != [_CAT_FILE_FORMAT]:
+        raise GitChangeUnavailable("unsupported Git object lookup arguments")
+    fixed_options = {option: option for option in _GIT_OPTIONS[subcommand]}
     arguments: list[str] = []
     for raw_argument in raw_arguments:
         argument = str(raw_argument)
@@ -566,16 +598,24 @@ def _validated_git_invocation(argv: list[str]) -> tuple[GitSubcommand, tuple[str
             raise GitChangeUnavailable("Git argument exceeds its byte bound")
         if any(ord(character) < 32 or ord(character) == 127 for character in argument):
             raise GitChangeUnavailable("Git argument contains control text")
-        arguments.append(argument)
-    return cast(GitSubcommand, argv[2]), tuple(arguments)
+        fixed = fixed_options.get(argument)
+        if fixed is not None:
+            arguments.append(fixed)
+        elif subcommand in ("diff", "merge-base") and _OBJECT_ID.fullmatch(argument):
+            arguments.append(bytes.fromhex(argument).hex())
+        else:
+            raise GitChangeUnavailable("unsupported internal Git argument")
+    return subcommand, tuple(arguments)
 
 
 def _start_git_process(
     subcommand: GitSubcommand,
     arguments: tuple[str, ...],
     root: Path,
+    *,
+    stdin: int | BinaryIO = subprocess.DEVNULL,
 ) -> subprocess.Popen[bytes]:
-    if subcommand not in _ALLOWED_GIT_SUBCOMMANDS:
+    if subcommand not in _GIT_SUBCOMMANDS:
         raise GitChangeUnavailable("unsupported internal Git subcommand")
     command = [
         "git",
@@ -592,7 +632,7 @@ def _start_git_process(
             command,
             cwd=root,
             env=_git_environment(),
-            stdin=subprocess.DEVNULL,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)),
@@ -601,7 +641,7 @@ def _start_git_process(
         command,
         cwd=root,
         env=_git_environment(),
-        stdin=subprocess.DEVNULL,
+        stdin=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -722,6 +762,8 @@ def _validate_base(value: str) -> str:
         raise GitChangeRequestError("Git base must be valid UTF-8 text") from exc
     if len(encoded) > 4096:
         raise GitChangeRequestError("Git base exceeds 4096 UTF-8 bytes")
+    if value.startswith("-") or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise GitChangeRequestError("Git base must not be option-like or contain control text")
     return value
 
 
@@ -729,19 +771,16 @@ def _resolve_commit(root: Path, revision: str, *, label: str, deadline: float) -
     try:
         raw = _run_git(
             root,
-            [
-                "git",
-                "--no-optional-locks",
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                f"{revision}^{{commit}}",
-            ],
+            ["git", "--no-optional-locks", "cat-file", _CAT_FILE_FORMAT],
             deadline=deadline,
+            revision=revision,
         )
     except GitChangeUnavailable as exc:
         raise GitChangeUnavailable(f"cannot resolve Git {label}: {exc}") from exc
-    return _decode_object_id(raw, label=label)
+    oid, separator, kind = raw.rstrip(b"\n").partition(b" ")
+    if separator != b" " or kind != b"commit":
+        raise GitChangeUnavailable(f"cannot resolve Git {label} as a commit")
+    return _decode_object_id(oid, label=label)
 
 
 def _merge_base(root: Path, base_oid: str, head_oid: str, *, deadline: float) -> str:
@@ -758,7 +797,7 @@ def _decode_object_id(raw: bytes, *, label: str) -> str:
         value = raw.strip().decode("ascii")
     except UnicodeDecodeError as exc:
         raise GitChangeUnavailable(f"Git returned a non-ASCII {label}") from exc
-    if not value or any(character not in "0123456789abcdefABCDEF" for character in value):
+    if not _OBJECT_ID.fullmatch(value):
         raise GitChangeUnavailable(f"Git returned an invalid {label}")
     return value.lower()
 

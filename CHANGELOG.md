@@ -3,6 +3,15 @@
 All notable public changes to Agent Mesh are recorded here. Agent Mesh is
 pre-1.0, so minor releases may change command or storage contracts.
 
+## [0.5.1] - 2026-11-30
+
+- Harden local Git change checks so revision text is resolved separately from
+  command-line options.
+- Harden Workbench document path and directory identity checks while preserving
+  ordinary Library access through search-only ancestors on supported platforms.
+
+[Upgrade an existing v0.4.2 project to v0.5.1](docs/adoption.md#moving-from-v042-to-v051).
+
 ## [0.5.0] - 2026-11-29
 
 If you use several agent chats, v0.5.0 gives you two places to resume work.
@@ -10,7 +19,7 @@ Open **Needs You** to answer a question in its project context. When you start
 another agent session, it can read the last handoff to see what was verified,
 what is waiting on you, and where to continue. You can leave the project and
 return without reconstructing every conversation.
-[Move an existing v0.4.2 project to v0.5.0](docs/adoption.md#moving-from-v042-to-v050).
+[Move an existing v0.4.2 project to v0.5.0](https://github.com/cbalgeman/agent-mesh/blob/v0.5.0/docs/adoption.md#moving-from-v042-to-v050).
 
 Portable distribution scope: stdlib core, Attention, and document evidence are
 included. Native Library count admission is disabled; selected counts requiring
@@ -514,6 +523,7 @@ compatibility reader can still load their supported top-level values, but
 adoption cannot safely synthesize the missing project identity table without a
 reviewed migration.
 
+[0.5.1]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.5.1
 [0.5.0]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.5.0
 [0.4.2]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.4.2
 [0.4.1]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.4.1

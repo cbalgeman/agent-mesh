@@ -7,7 +7,7 @@ boundaries and changes of agent.
 
 **Already using v0.4.2?** When you return to a project, you can see which
 questions need your answer and let the next agent pick up where the last one
-stopped. The [upgrade guide for existing users](docs/adoption.md#moving-from-v042-to-v050)
+stopped. The [upgrade guide for existing users](docs/adoption.md#moving-from-v042-to-v051)
 explains what changes in your day, which features you turn on, and when agent
 work can use model tokens.
 
@@ -161,11 +161,11 @@ dependency.
 
 ## Install and verify
 
-Once v0.5.0 is available on PyPI, install it in the Python environment you will
+Once v0.5.1 is available on PyPI, install it in the Python environment you will
 use for Agent Mesh.
 
 ```bash
-python -m pip install "my-agent-mesh==0.5.0"
+python -m pip install "my-agent-mesh==0.5.1"
 ```
 
 Confirm that the installed package and both command-line tools are available:
@@ -180,7 +180,7 @@ agent-q --help
 agent-mesh doctor
 ```
 
-Both version commands should report `0.5.0`. In a fresh project, run
+Both version commands should report `0.5.1`. In a fresh project, run
 `agent-mesh doctor` again after adoption if it reports missing managed
 instructions.
 
@@ -204,7 +204,7 @@ workflow. Give your coding agent access to the repository you want to adopt,
 then send this instruction:
 
 ```text
-Adopt Agent Mesh in the target repository. Install my-agent-mesh==0.5.0 from
+Adopt Agent Mesh in the target repository. Install my-agent-mesh==0.5.1 from
 PyPI once available. Read the AI Agent guide below and the official adoption,
 configuration, privacy, and migration docs at
 https://github.com/cbalgeman/agent-mesh/tree/main before changing the target

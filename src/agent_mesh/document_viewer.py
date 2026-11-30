@@ -7,6 +7,7 @@ It does not remember a path or create an agent-readable document identity.
 from __future__ import annotations
 
 import hashlib
+import errno
 import os
 import stat
 from contextlib import ExitStack
@@ -28,6 +29,14 @@ class ExplicitDocumentViewError(RuntimeError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def _local_component(value: str) -> str:
+    """Return an exact leaf name suitable for a single descriptor-relative operation."""
+    name = os.path.basename(value)
+    if name != value or name in {"", ".", ".."} or "\x00" in name:
+        raise OSError(errno.EINVAL, "Expected one local filename component")
+    return name
 
 
 def _selected_path(path: str | Path) -> tuple[str, tuple[str, ...], str]:
@@ -75,7 +84,8 @@ def _verify_open_chain(chain: list[tuple[int, str, int]], file_fd: int) -> None:
     # verified must not make an orphaned descriptor look like the live path.
     for sequence in (chain, reversed(chain)):
         for parent_fd, component, child_fd in sequence:
-            named = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
+            name = _local_component(component)
+            named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             opened = os.fstat(child_fd)
             if _identity(named) != _identity(opened):
                 raise ExplicitDocumentViewError(
@@ -104,26 +114,35 @@ def view_document_path(path: str | Path) -> dict[str, object]:
     nonblock = getattr(os, "O_NONBLOCK", 0)
     search = getattr(os, "O_SEARCH", os.O_RDONLY)
     chain: list[tuple[int, str, int]] = []
+    selected: os.stat_result | None = None
     try:
         with ExitStack() as opened:
             parent_fd = os.open("/", search | directory | cloexec)
             opened.callback(os.close, parent_fd)
             for index, component in enumerate(parts):
+                name = _local_component(component)
                 leaf = index == len(parts) - 1
                 flags = nofollow | cloexec
                 if leaf:
-                    flags |= os.O_RDONLY | nonblock  # A FIFO must never block the server.
+                    selected = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(selected.st_mode):
+                        raise OSError(errno.ELOOP, "The selected file is a symbolic link")
+                    if not stat.S_ISREG(selected.st_mode) or selected.st_mode & 0o111:
+                        raise ExplicitDocumentViewError(
+                            "unsupported_file", "Select a regular, non-executable text file."
+                        )
+                    flags |= os.O_RDONLY | nonblock
                 else:
                     flags |= search | directory
-                child_fd = os.open(component, flags, dir_fd=parent_fd)
+                child_fd = os.open(name, flags, dir_fd=parent_fd)
                 opened.callback(os.close, child_fd)
-                chain.append((parent_fd, component, child_fd))
+                chain.append((parent_fd, name, child_fd))
                 parent_fd = child_fd
             file_fd = parent_fd
             before = os.fstat(file_fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_mode & 0o111:
+            if selected is None or _identity(before) != _identity(selected):
                 raise ExplicitDocumentViewError(
-                    "unsupported_file", "Select a regular, non-executable text file."
+                    "changed", "The selected file changed during the read. Select it again."
                 )
             if before.st_size > MAX_EXPLICIT_DOCUMENT_BYTES:
                 raise ExplicitDocumentViewError(
