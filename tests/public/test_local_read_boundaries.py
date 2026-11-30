@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -144,6 +145,47 @@ def test_library_preview_and_authorized_open_preserve_local_names(tmp_path: Path
     result = library.read_document(opened["document_id"], projects=registered, authority_root=authority)
     assert result["readable"]
     assert result["content"] == "review text\n"
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("shorthand", ["~", "~fixture"])
+def test_library_home_shorthand_still_requires_exact_browse_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shorthand: str,
+) -> None:
+    import pwd
+
+    root = tmp_path.resolve()
+    home = root / "local home"
+    folder = home / "Library notes"
+    folder.mkdir(parents=True)
+    note = folder / "Résumé [draft].md"
+    note.write_text("review text\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(library, "account_home", lambda: home)
+
+    def lookup(name: str) -> SimpleNamespace:
+        assert name == "fixture"
+        return SimpleNamespace(pw_dir=str(home))
+
+    monkeypatch.setattr(pwd, "getpwnam", lookup)
+    selected_folder = f"{shorthand}/{folder.name}"
+    selected_note = f"{selected_folder}/{note.name}"
+    authority = root / "authority"
+    preview = library.preview_root_authorization(selected_folder, scope_kind="chosen_folder")
+    assert preview["resolved_path"] == str(folder)
+    assert (preview["root_device"], preview["root_inode"]) == (
+        folder.stat().st_dev, folder.stat().st_ino,
+    )
+    with pytest.raises(library.LibraryRootAuthorizationRequired):
+        library.open_document_path(selected_note, projects=[], authority_root=authority)
+    library.authorize_root(
+        selected_folder, scope_kind="chosen_folder", actor="fixture",
+        preview_sha256=preview["preview_sha256"], confirmation=preview["confirmation"],
+        authority_root=authority,
+    )
+    opened = library.open_document_path(selected_note, projects=[], authority_root=authority)
+    view = library.read_document(opened["document_id"], projects=[], authority_root=authority)
+    assert view["readable"] and view["content"] == "review text\n"
 
 
 @pytestmark_posix
