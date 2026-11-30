@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from agent_mesh.config import ConfigError, load_config
+from agent_mesh.config import ConfigError, LEGACY_STORE_ID_RE, STORE_ID_RE, load_config
+from agent_mesh.core.hashing import canonical_json
 from agent_mesh.core.lock import acquire
 
 
@@ -26,6 +27,14 @@ _STAT_SUPPORTS_DIR_FD = os.stat in os.supports_dir_fd
 
 class ProjectRegistryError(RuntimeError):
     """Raised when the machine-local project registry is invalid."""
+
+
+class ProjectRegistrySnapshotError(ProjectRegistryError):
+    """Raised when a strict, query-only registry snapshot cannot be produced."""
+
+    def __init__(self, category: str, message: str) -> None:
+        super().__init__(message)
+        self.category = category
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,58 @@ class RegisteredProject:
             "name": self.name,
             "root": str(self.root),
         }
+
+
+@dataclass(frozen=True)
+class LibraryProjectMember(RegisteredProject):
+    """One fully accounted registry row, not necessarily usable Library authority."""
+
+    membership_state: str = "available"
+    root_device: int | None = None
+    root_inode: int | None = None
+
+
+@dataclass(frozen=True)
+class LibraryProjectMembershipSnapshot:
+    """A complete bounded registry read; each row retains its authority state."""
+
+    rows: tuple[LibraryProjectMember, ...]
+    revision_sha256: str
+    raw_row_count: int
+    ignored_invalid_count: int
+
+
+@dataclass(frozen=True)
+class RegisteredProjectSnapshot:
+    """One exact v1 registry row and its content-bound authority revision."""
+
+    id: str
+    key: str
+    name: str
+    root: Path
+    revision_sha256: str
+
+
+@dataclass(frozen=True)
+class ProjectRegistrySnapshot:
+    """A bounded, no-follow, non-migrating read of the machine registry."""
+
+    path: Path
+    revision_sha256: str
+    file_device: int | None
+    file_inode: int | None
+    file_size: int
+    file_mtime_ns: int | None
+    entries: tuple[RegisteredProjectSnapshot, ...]
+
+
+@dataclass(frozen=True)
+class _BoundedRegistryRead:
+    payload: bytes
+    device: int | None
+    inode: int | None
+    size: int
+    mtime_ns: int | None
 
 
 @dataclass(frozen=True)
@@ -280,7 +341,279 @@ def list_registered_projects_bounded(
     return sorted(projects, key=lambda item: (item.name.casefold(), str(item.root)))
 
 
+def _library_root_identity(root: Path) -> tuple[int, int] | None:
+    """Read one lexical root without following any existing path component."""
+
+    current = Path(root.anchor)
+    for part in ("", *root.parts[1:]):
+        current /= part
+        try:
+            observed = current.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+        if stat.S_ISLNK(observed.st_mode):
+            raise ProjectRegistryError("Library registry root contains a symbolic link")
+    return (observed.st_dev, observed.st_ino) if stat.S_ISDIR(observed.st_mode) else None
+
+
+def list_library_project_membership_bounded(
+    *,
+    max_entries: int,
+    deadline: float,
+    max_bytes: int = MAX_PROJECT_REGISTRY_BYTES,
+) -> LibraryProjectMembershipSnapshot:
+    """Read complete Library membership without migration or compatibility omissions.
+
+    Unavailable and syntactically invalid rows remain marked so Library can
+    compare them against prior exact grants before considering any revocation.
+    No returned row by itself is a grant.
+    """
+
+    if max_entries < 0 or max_bytes < 1:
+        raise ProjectRegistryError("Invalid bounded Library registry limits")
+    if time.monotonic() >= deadline:
+        raise ProjectRegistryError("Library registry enumeration exceeded its time bound")
+    path = registry_path()
+    bounded = _bounded_registry_read(path, maximum=max_bytes)
+    if bounded.device is None:
+        raise ProjectRegistryError("Library project registry is missing; membership is unverified")
+    if time.monotonic() >= deadline:
+        raise ProjectRegistryError("Library registry enumeration exceeded its time bound")
+    try:
+        data = tomllib.loads(bounded.payload.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ProjectRegistryError("Library project registry is malformed or truncated") from exc
+    if (
+        data.get("schema_version") != REGISTRY_SCHEMA_VERSION
+        or set(data) - {"schema_version", "projects"}
+        or not isinstance(data.get("projects", []), list)
+    ):
+        raise ProjectRegistryError("Library project registry schema is incompatible")
+    raw_rows = data.get("projects", [])
+    if len(raw_rows) > max_entries:
+        raise ProjectRegistryError(f"Library project registry exceeds its entry bound ({max_entries})")
+    seen_ids: set[str] = set()
+    seen_roots: set[Path] = set()
+    seen_keys: set[str] = set()
+    effective_ids: set[str] = set()
+    members: list[LibraryProjectMember] = []
+    invalid_count = 0
+    for index, raw in enumerate(raw_rows):
+        if time.monotonic() >= deadline:
+            raise ProjectRegistryError("Library registry enumeration exceeded its time bound")
+        if not isinstance(raw, dict):
+            raise ProjectRegistryError(f"Library registry row {index} is malformed")
+        raw_id = raw.get("id")
+        raw_root = raw.get("root")
+        if not isinstance(raw_id, str) or not raw_id.strip() or not isinstance(raw_root, str):
+            raise ProjectRegistryError(f"Library registry row {index} has ambiguous membership")
+        if raw_id != raw_id.strip() or not raw_root or raw_root != raw_root.strip():
+            raise ProjectRegistryError(f"Library registry row {index} has ambiguous membership")
+        root = Path(raw_root)
+        if not root.is_absolute() or str(Path(os.path.normpath(raw_root))) != raw_root:
+            raise ProjectRegistryError(f"Library registry row {index} root is not lexical absolute")
+        if raw_id in seen_ids or root in seen_roots:
+            raise ProjectRegistryError("Library registry has conflicting IDs or roots")
+        seen_ids.add(raw_id)
+        seen_roots.add(root)
+        raw_key = raw.get("key")
+        raw_name = raw.get("name")
+        valid_shape = (
+            set(raw) == {"id", "key", "name", "root"}
+            and isinstance(raw_key, str) and bool(raw_key.strip())
+            and isinstance(raw_name, str) and bool(raw_name.strip())
+            and raw_key == raw_key.strip() and raw_name == raw_name.strip()
+        )
+        if isinstance(raw_key, str) and raw_key:
+            if raw_key in seen_keys:
+                raise ProjectRegistryError("Library registry has conflicting keys")
+            seen_keys.add(raw_key)
+        valid_shape = valid_shape and bool(
+            STORE_ID_RE.fullmatch(raw_id) or LEGACY_STORE_ID_RE.fullmatch(raw_id)
+        )
+        state = "invalid" if not valid_shape else "unavailable"
+        identifier = raw_id
+        key = raw_key if isinstance(raw_key, str) else ""
+        name = raw_name if isinstance(raw_name, str) else ""
+        identity = _library_root_identity(root)
+        if valid_shape and identity is not None:
+            try:
+                config = load_config(root)
+            except (ConfigError, OSError, tomllib.TOMLDecodeError):
+                config = None
+            if config is not None:
+                current_id = config.store_id or legacy_project_id(config.project_root)
+                if (config.project_root.resolve() != root
+                    or raw_id not in {current_id, legacy_project_id(root)}
+                    or config.project_key != raw_key):
+                    raise ProjectRegistryError("Library registry project identity conflicts with config")
+                if _library_root_identity(root) != identity:
+                    raise ProjectRegistryError("Library registry root identity changed during read")
+                try:
+                    validate_registered_project_storage(config)
+                except (ProjectRegistryError, OSError):
+                    pass
+                else:
+                    if _library_root_identity(root) != identity:
+                        raise ProjectRegistryError("Library registry root identity changed during read")
+                    state = "available"
+                    identifier = current_id
+                    key = config.project_key
+                    name = config.project_name or root.name
+        if time.monotonic() >= deadline:
+            raise ProjectRegistryError("Library registry enumeration exceeded its time bound")
+        if identifier in effective_ids:
+            raise ProjectRegistryError("Library registry has conflicting effective IDs")
+        effective_ids.add(identifier)
+        if state == "invalid":
+            invalid_count += 1
+        members.append(LibraryProjectMember(
+            id=identifier, key=key, name=name, root=root, membership_state=state,
+            root_device=identity[0] if state == "available" and identity is not None else None,
+            root_inode=identity[1] if state == "available" and identity is not None else None,
+        ))
+    return LibraryProjectMembershipSnapshot(
+        rows=tuple(members),
+        revision_sha256=hashlib.sha256(bounded.payload).hexdigest(),
+        raw_row_count=len(raw_rows),
+        ignored_invalid_count=invalid_count,
+    )
+
+
+def read_project_registry_snapshot(
+    *,
+    max_entries: int,
+    deadline: float,
+    max_bytes: int = MAX_PROJECT_REGISTRY_BYTES,
+) -> ProjectRegistrySnapshot:
+    """Return a strict content-bound registry snapshot without migration or repair.
+
+    This is the read primitive for cross-project authority resolution. Unlike the
+    compatibility listing API, it rejects malformed and legacy rows instead of
+    silently omitting them, so an incomplete authority set cannot look empty.
+    """
+
+    if max_entries < 0 or max_bytes < 1:
+        raise ProjectRegistrySnapshotError(
+            "incompatible", "Invalid bounded project-registry limits"
+        )
+    if time.monotonic() >= deadline:
+        raise ProjectRegistrySnapshotError(
+            "unavailable", "Project registry enumeration exceeded its time bound"
+        )
+    path = registry_path()
+    try:
+        bounded = _bounded_registry_read(path, maximum=max_bytes)
+    except ProjectRegistryError as exc:
+        message = str(exc)
+        if "changed while it was read" in message:
+            category = "stale"
+        elif message.startswith("Cannot read project registry"):
+            category = "unavailable"
+        else:
+            category = "incompatible"
+        raise ProjectRegistrySnapshotError(category, message) from exc
+    if time.monotonic() >= deadline:
+        raise ProjectRegistrySnapshotError(
+            "unavailable", "Project registry enumeration exceeded its time bound"
+        )
+
+    payload = bounded.payload
+    revision = hashlib.sha256(payload).hexdigest()
+    if not payload:
+        return ProjectRegistrySnapshot(
+            path=path,
+            revision_sha256=revision,
+            file_device=bounded.device,
+            file_inode=bounded.inode,
+            file_size=bounded.size,
+            file_mtime_ns=bounded.mtime_ns,
+            entries=(),
+        )
+    try:
+        data = tomllib.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ProjectRegistrySnapshotError(
+            "incompatible", f"Cannot read project registry {path}: {exc}"
+        ) from exc
+    if data.get("schema_version") != REGISTRY_SCHEMA_VERSION:
+        raise ProjectRegistrySnapshotError(
+            "incompatible",
+            f"Unsupported project registry schema in {path}; "
+            f"expected {REGISTRY_SCHEMA_VERSION}",
+        )
+    if set(data) - {"schema_version", "projects"}:
+        raise ProjectRegistrySnapshotError(
+            "incompatible", f"Project registry contains unsupported top-level fields: {path}"
+        )
+    raw_projects = data.get("projects", [])
+    if not isinstance(raw_projects, list):
+        raise ProjectRegistrySnapshotError(
+            "incompatible", f"Invalid projects list in {path}"
+        )
+    if len(raw_projects) > max_entries:
+        raise ProjectRegistrySnapshotError(
+            "incompatible",
+            f"Project registry exceeds its entry bound ({max_entries})",
+        )
+
+    entries: list[RegisteredProjectSnapshot] = []
+    required = {"id", "key", "name", "root"}
+    for index, raw in enumerate(raw_projects):
+        if time.monotonic() >= deadline:
+            raise ProjectRegistrySnapshotError(
+                "unavailable", "Project registry enumeration exceeded its time bound"
+            )
+        if not isinstance(raw, dict) or set(raw) != required:
+            raise ProjectRegistrySnapshotError(
+                "incompatible", f"Project registry row {index} has an unsupported shape"
+            )
+        if not all(isinstance(raw[field], str) and raw[field].strip() for field in required):
+            raise ProjectRegistrySnapshotError(
+                "incompatible", f"Project registry row {index} requires non-empty strings"
+            )
+        normalized = {field: str(raw[field]).strip() for field in sorted(required)}
+        root = Path(normalized["root"])
+        if not root.is_absolute():
+            raise ProjectRegistrySnapshotError(
+                "incompatible", f"Project registry row {index} root must be absolute"
+            )
+        canonical_root = Path(os.path.normpath(normalized["root"]))
+        if str(canonical_root) != normalized["root"]:
+            raise ProjectRegistrySnapshotError(
+                "incompatible",
+                f"Project registry row {index} root must be lexically canonical",
+            )
+        entry_revision = hashlib.sha256(
+            b"agent-mesh:project-registry-entry:v1\x00" + canonical_json(normalized)
+        ).hexdigest()
+        entries.append(
+            RegisteredProjectSnapshot(
+                id=normalized["id"],
+                key=normalized["key"],
+                name=normalized["name"],
+                root=canonical_root,
+                revision_sha256=entry_revision,
+            )
+        )
+    return ProjectRegistrySnapshot(
+        path=path,
+        revision_sha256=revision,
+        file_device=bounded.device,
+        file_inode=bounded.inode,
+        file_size=bounded.size,
+        file_mtime_ns=bounded.mtime_ns,
+        entries=tuple(entries),
+    )
+
+
 def _bounded_registry_bytes(path: Path, *, maximum: int) -> bytes:
+    return _bounded_registry_read(path, maximum=maximum).payload
+
+
+def _bounded_registry_read(path: Path, *, maximum: int) -> _BoundedRegistryRead:
     flags = (
         os.O_RDONLY
         | getattr(os, "O_BINARY", 0)
@@ -294,7 +627,9 @@ def _bounded_registry_bytes(path: Path, *, maximum: int) -> bytes:
                 raise ProjectRegistryError(f"Project registry is not a regular file: {path}")
             fd = os.open(path.name, flags, dir_fd=parent_fd)
     except FileNotFoundError:
-        return b""
+        return _BoundedRegistryRead(
+            payload=b"", device=None, inode=None, size=0, mtime_ns=None
+        )
     except ProjectRegistryError:
         raise
     except OSError as exc:
@@ -328,7 +663,13 @@ def _bounded_registry_bytes(path: Path, *, maximum: int) -> bytes:
         or opened.st_mtime_ns != after.st_mtime_ns
     ):
         raise ProjectRegistryError("Project registry changed while it was read")
-    return payload
+    return _BoundedRegistryRead(
+        payload=payload,
+        device=after.st_dev,
+        inode=after.st_ino,
+        size=after.st_size,
+        mtime_ns=after.st_mtime_ns,
+    )
 
 
 @contextmanager

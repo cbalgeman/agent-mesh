@@ -41,7 +41,7 @@ other drivers follow their runtime families rather than multiplying by model.
 | External/manual agent participation | Provider-neutral; no runtime driver required. |
 | Managed one-shot launch | Built-in `openai` + `codex-cli` driver. |
 | Project-local managed one-shot launch | Supported through explicit, digest-pinned `agent-mesh.runtime-driver.v1`; project-trusted, not official provider support. |
-| Managed exact provider continuity | Built-in `openai` + `codex-cli` driver for explicitly reviewed app-server protocol versions. |
+| Managed provider continuity | The built-in `openai` + `codex-cli` transport is implemented, but profiles requiring repository or tool access fail closed until the installed app-server has path-bound no-model effective-capability evidence; generated-schema proof covers continuity only. |
 | Official built-in Claude, Gemini, Cursor, or other launch | Not implemented; built-in selection fails closed before canonical launch events. |
 
 The runtime registry is the sole managed-dispatch selection seam. CLI and core
@@ -120,15 +120,22 @@ provider-specific proof of executable version, model availability,
 authentication/billing, capabilities, permission mode, and any exact continuity
 transport. A driver does not weaken or skip the generic checks.
 
+Each effective-capability result is scoped to the runtime path the profile will
+actually launch. Evidence from a one-shot command, alternate harness, or help
+surface cannot prove a resumable transport. An unimplemented path-specific
+probe is `UNVERIFIED`, not an inferred pass, and makes the profile ineligible
+before canonical launch records are appended. Continuity negotiation remains a
+separate check and cannot substitute for repository or tool evidence.
+
 The generic boundary requires exactly one driver result for version, model,
 authentication/billing, capabilities, and permission mode. Missing, duplicate,
 or generic-name-shadowing results fail `driver_evidence`. A resumable profile
 also requires the driver's separate declared continuity proof; an ordinary
 version or capability result cannot double as continuity evidence.
 
-The factory receives only the validated profile, resolved executable, canonical
-events path, and opaque project scope. It returns an adapter whose launch and
-identity handshake obey the pinned runtime-profile contract above and the
+The factory receives only the validated profile, resolved executable, observed
+runtime version, canonical events path, and opaque project scope. It returns an
+adapter whose launch and identity handshake obey the negotiated runtime-profile contract above and the
 durable identity-handshake contract in [Agent instances](agent-instances.md)
 (development decisions D002 and D006). Provider-specific code may not enter the
 canonical dispatch schema, CLI routing logic, or participant identity model.
@@ -137,7 +144,7 @@ canonical dispatch schema, CLI routing logic, or participant identity model.
 
 An official driver is not enabled for live dispatch until tests prove:
 
-- exact executable-version observation and runtime-catalog model discovery;
+- executable-version observation, compatibility-policy evaluation, and runtime-catalog model discovery;
 - authentication and billing boundary without a billed model probe;
 - repository, tool, network, and permission capabilities from machine-verifiable
   surfaces rather than model-name inference;
@@ -151,7 +158,7 @@ An official driver is not enabled for live dispatch until tests prove:
 - crash, retry, ambiguity, and duplicate-turn behavior for every claimed
   continuity mode;
 - a real installed-runtime preflight and launch vertical before the support
-  matrix calls the driver available.
+  contract calls the driver available.
 
 A synthetic second-family managed vertical remains in core tests so a future
 refactor cannot silently restore Codex-specific branches or weaken the shared

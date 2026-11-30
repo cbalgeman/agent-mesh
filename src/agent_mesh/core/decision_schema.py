@@ -7,8 +7,10 @@ import json
 import os
 import re
 import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping
 
 from agent_mesh.core.decision_glob import DecisionGlobError, validate_decision_patterns
@@ -44,15 +46,49 @@ DECISION_EVIDENCE_KINDS = (
     "reference_screenshot",
     "prior_art_link",
     "verification_run",
+    "agent_ruling_revision",
 )
+
+DECISION_CONTRACT_VERSION = 7
+DECISION_V8_CONTRACT_DISCRIMINATOR = "agent-mesh.decision.v8"
+MAX_DECISION_CONTRACT_DOCUMENTS = 32
+MAX_DECISION_CONTRACT_DOCUMENT_PATH_BYTES = 4096
+DECISION_FILE_EVIDENCE_KINDS = frozenset({"test_artifact", "reference_screenshot"})
+DECISION_FILE_EVIDENCE_SEPARATOR = "@sha256:"
+MAX_DECISION_FILE_EVIDENCE_BYTES = 64 * 1024 * 1024
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 _ASSUMPTION_ID_RE = re.compile(r"A[1-9][0-9]*")
 
 VERIFICATION_EXECUTION_MODE_ARGV = "argv"
+VERIFICATION_EXECUTION_MODE_SAFE_ARGV_V1 = "safe_argv_v1"
 VERIFICATION_EXECUTION_MODE_LEGACY_ARGV = "legacy_argv"
 VERIFICATION_EXECUTION_MODE_LEGACY_SHELL = "legacy_shell"
 VERIFICATION_EXECUTABLE_STATUSES = frozenset({"accepted", "in_force"})
 _SHELL_CONTROL_CHARS = frozenset("();<>|&")
+SAFE_VERIFICATION_SCHEMA = "agent-mesh.decision-verification.v1"
+SAFE_VERIFICATION_FIELDS = frozenset(
+    {
+        "schema",
+        "argv",
+        "executable",
+        "cwd",
+        "environment_allowlist",
+        "credential_policy",
+        "network_policy",
+        "timeout_seconds",
+        "output_ceiling_bytes",
+        "mutation_policy",
+        "expected_exit_codes",
+    }
+)
+SAFE_VERIFICATION_DERIVED_FIELDS = frozenset(
+    {"command", "execution_mode", "expected_signal"}
+)
+SAFE_VERIFICATION_MAX_TIMEOUT_SECONDS = 3600
+SAFE_VERIFICATION_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+_ENVIRONMENT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_CREDENTIAL_NAME_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 DECISION_BODY_FORMAT_GENERATED_V1 = "generated_v1"
 DECISION_BODY_FORMAT_CUSTOM = "custom"
 DECISION_BODY_FORMAT_UNKNOWN = "unknown"
@@ -230,8 +266,308 @@ def normalize_decision_assumptions(values: Iterable[Any] | None) -> list[dict[st
     return normalized
 
 
+def normalize_decision_file_evidence_reference(
+    value: Any,
+    *,
+    require_digest: bool,
+) -> tuple[str, str | None]:
+    """Return one normalized repository path and its optional SHA-256 binding."""
+
+    reference = str(value).strip()
+    path_value, separator, digest = reference.rpartition(DECISION_FILE_EVIDENCE_SEPARATOR)
+    if separator:
+        if _SHA256_RE.fullmatch(digest) is None:
+            raise ValueError(
+                "file evidence SHA-256 must be exactly 64 lowercase hexadecimal characters"
+            )
+    else:
+        path_value = reference
+        digest = ""
+        if require_digest:
+            raise ValueError(
+                "file evidence must use PATH@sha256:DIGEST with a 64-character "
+                "lowercase SHA-256 digest"
+            )
+
+    if not path_value or "\x00" in path_value:
+        raise ValueError("file evidence path must be a non-empty repository-relative path")
+    if "\\" in path_value:
+        raise ValueError("file evidence path must use '/' separators")
+    if path_value.startswith("/") or re.match(r"^[A-Za-z]:/", path_value):
+        raise ValueError(f"file evidence path must be repository-relative: {path_value}")
+    path = PurePosixPath(path_value)
+    if any(part == ".." for part in path.parts):
+        raise ValueError(f"file evidence path must not traverse outside the repository: {path_value}")
+    normalized_path = path.as_posix()
+    if normalized_path in {"", "."}:
+        raise ValueError("file evidence path must identify a file")
+    if normalized_path.startswith("../"):
+        raise ValueError(f"file evidence path must not traverse outside the repository: {path_value}")
+    return normalized_path, digest or None
+
+
+def parse_decision_contract_version(value: Any) -> int:
+    """Return the internal version while keeping V8's wire discriminator closed."""
+
+    if value is None or value == "":
+        return 0
+    if value == DECISION_V8_CONTRACT_DISCRIMINATOR:
+        return 8
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("decision_contract_version is unsupported")
+    version = value
+    if version < 0 or version > DECISION_CONTRACT_VERSION:
+        raise ValueError(f"unsupported decision_contract_version: {value}")
+    return version
+
+
+def normalize_decision_contract_documents(value: Any) -> list[str]:
+    """Validate the closed, canonical V8 contract-document binding array."""
+
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("contract_documents must be a string array")
+    if len(value) > MAX_DECISION_CONTRACT_DOCUMENTS:
+        raise ValueError(
+            "contract_documents exceeds the maximum of "
+            f"{MAX_DECISION_CONTRACT_DOCUMENTS} bindings"
+        )
+    normalized: list[str] = []
+    for item in value:
+        try:
+            item.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("contract document bindings must be valid UTF-8") from exc
+        path, digest = normalize_decision_file_evidence_reference(item, require_digest=True)
+        assert digest is not None
+        if len(path.encode("utf-8")) > MAX_DECISION_CONTRACT_DOCUMENT_PATH_BYTES:
+            raise ValueError(
+                "contract document path exceeds "
+                f"{MAX_DECISION_CONTRACT_DOCUMENT_PATH_BYTES} UTF-8 bytes"
+            )
+        normalized.append(f"{path}{DECISION_FILE_EVIDENCE_SEPARATOR}{digest}")
+    if len(normalized) != len(set(normalized)):
+        raise ValueError("contract_documents must not contain duplicate bindings")
+    if normalized != sorted(normalized):
+        raise ValueError("contract_documents must be canonically sorted")
+    return normalized
+
+
+def _decision_file_evidence_digest(project_root: Path, relative_path: str) -> str:
+    """Read one contained regular file stably and return its SHA-256 digest."""
+
+    try:
+        root = project_root.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("decision evidence repository is unavailable") from exc
+    lexical = root / relative_path
+    try:
+        candidate = lexical.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"file evidence is unavailable: {relative_path}") from exc
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"file evidence path escapes the repository: {relative_path}") from exc
+
+    try:
+        candidate_stat = candidate.stat()
+        if not stat.S_ISREG(candidate_stat.st_mode):
+            raise ValueError(f"file evidence path is not a regular file: {relative_path}")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        descriptor = os.open(candidate, flags)
+        with os.fdopen(descriptor, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"file evidence path is not a regular file: {relative_path}")
+            if before.st_size > MAX_DECISION_FILE_EVIDENCE_BYTES:
+                raise ValueError(
+                    "file evidence exceeds "
+                    f"{MAX_DECISION_FILE_EVIDENCE_BYTES} bytes: {relative_path}"
+                )
+            digest = hashlib.sha256()
+            observed_bytes = 0
+            while chunk := handle.read(1024 * 1024):
+                observed_bytes += len(chunk)
+                if observed_bytes > MAX_DECISION_FILE_EVIDENCE_BYTES:
+                    raise ValueError(
+                        "file evidence exceeds "
+                        f"{MAX_DECISION_FILE_EVIDENCE_BYTES} bytes: {relative_path}"
+                    )
+                digest.update(chunk)
+            after = os.fstat(handle.fileno())
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"file evidence cannot be read safely: {relative_path}") from exc
+
+    before_identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    after_identity = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+    if before_identity != after_identity:
+        raise ValueError(f"file evidence changed while being read: {relative_path}")
+    return digest.hexdigest()
+
+
+def bind_decision_file_evidence(
+    project_root: Path,
+    value: Any,
+    *,
+    allow_extensions: bool = False,
+) -> dict[str, list[str]]:
+    """Resolve file evidence to normalized repository paths bound to exact bytes."""
+
+    normalized = normalize_decision_evidence(value, allow_extensions=allow_extensions)
+    bound: dict[str, list[str]] = {}
+    for kind, references in normalized.items():
+        if kind not in DECISION_FILE_EVIDENCE_KINDS:
+            bound[kind] = references
+            continue
+        bound_references: list[str] = []
+        for reference in references:
+            relative_path, expected_digest = normalize_decision_file_evidence_reference(
+                reference,
+                require_digest=False,
+            )
+            observed_digest = _decision_file_evidence_digest(project_root, relative_path)
+            if expected_digest is not None and expected_digest != observed_digest:
+                raise ValueError(
+                    "file evidence digest mismatch for "
+                    f"{relative_path}: expected {expected_digest}, found {observed_digest}"
+                )
+            bound_references.append(
+                f"{relative_path}{DECISION_FILE_EVIDENCE_SEPARATOR}{observed_digest}"
+            )
+        bound[kind] = sorted(normalize_decision_strings(bound_references))
+    return {kind: bound[kind] for kind in sorted(bound)}
+
+
+def decision_file_evidence_references(value: Any) -> tuple[str, ...]:
+    """Return the stored file-reference values from normalized decision evidence."""
+
+    normalized = normalize_decision_evidence(value, allow_extensions=True)
+    return tuple(
+        reference
+        for kind in sorted(DECISION_FILE_EVIDENCE_KINDS)
+        for reference in normalized.get(kind, [])
+    )
+
+
+def validate_decision_file_evidence_revision_reason(
+    current_evidence: Any,
+    next_evidence: Any,
+    reason: str,
+) -> None:
+    """Require an explicit prior value and explanation for each changed file binding."""
+
+    current_references = decision_file_evidence_references(current_evidence)
+    next_references = set(decision_file_evidence_references(next_evidence))
+    changed_references = [
+        reference for reference in current_references if reference not in next_references
+    ]
+    if not changed_references:
+        return
+    unnamed_references = [reference for reference in changed_references if reference not in reason]
+    if unnamed_references:
+        raise ValueError(
+            "changing or removing file evidence requires the revision reason to name each "
+            "prior stored value exactly: " + ", ".join(unnamed_references)
+        )
+    explanation = reason
+    for reference in changed_references:
+        explanation = explanation.replace(reference, "")
+    if re.search(r"[A-Za-z0-9]", explanation) is None:
+        raise ValueError(
+            "changing or removing file evidence requires the revision reason to explain "
+            "the deliberate change in addition to naming the prior stored value"
+        )
+
+
+def decision_file_evidence_detail(
+    project_root: Path,
+    reference: Any,
+    *,
+    contract_version: int,
+) -> dict[str, Any]:
+    """Return a human-readable, advisory current-state view of one file reference."""
+
+    canonical_reference = str(reference).strip()
+    if contract_version < DECISION_CONTRACT_VERSION:
+        try:
+            path, digest = normalize_decision_file_evidence_reference(
+                canonical_reference,
+                require_digest=False,
+            )
+        except ValueError:
+            path, digest = canonical_reference, None
+        return {
+            "path": path,
+            "sha256": digest or "",
+            "short_sha256": (digest[:12] if digest else ""),
+            "canonical_reference": canonical_reference,
+            "status": "legacy_unbound",
+            "message": "Legacy V5/V6 file evidence has no canonical content binding.",
+        }
+
+    try:
+        path, digest = normalize_decision_file_evidence_reference(
+            canonical_reference,
+            require_digest=True,
+        )
+    except ValueError as exc:
+        return {
+            "path": canonical_reference,
+            "sha256": "",
+            "short_sha256": "",
+            "canonical_reference": canonical_reference,
+            "status": "unavailable",
+            "message": "The stored V7 file reference is invalid and cannot be verified.",
+            "diagnostic": str(exc),
+        }
+    assert digest is not None
+    try:
+        observed_digest = _decision_file_evidence_digest(project_root, path)
+    except ValueError as exc:
+        return {
+            "path": path,
+            "sha256": digest,
+            "short_sha256": digest[:12],
+            "canonical_reference": canonical_reference,
+            "status": "unavailable",
+            "message": "The current project file could not be read safely.",
+            "diagnostic": str(exc),
+        }
+    if observed_digest != digest:
+        return {
+            "path": path,
+            "sha256": digest,
+            "short_sha256": digest[:12],
+            "observed_sha256": observed_digest,
+            "observed_short_sha256": observed_digest[:12],
+            "canonical_reference": canonical_reference,
+            "status": "mismatched",
+            "message": "The current project file does not match the stored digest.",
+        }
+    return {
+        "path": path,
+        "sha256": digest,
+        "short_sha256": digest[:12],
+        "observed_sha256": observed_digest,
+        "observed_short_sha256": observed_digest[:12],
+        "canonical_reference": canonical_reference,
+        "status": "bound",
+        "message": "The current project file matches the stored digest.",
+    }
+
+
 def normalize_decision_evidence(
-    value: Any, *, allow_extensions: bool = False
+    value: Any,
+    *,
+    allow_extensions: bool = False,
+    require_bound_file_evidence: bool = False,
 ) -> dict[str, list[str]]:
     """Return a canonical evidence-kind to reference mapping."""
 
@@ -255,7 +591,23 @@ def normalize_decision_evidence(
             values = raw_values if isinstance(raw_values, list) else [raw_values]
         else:
             raise ValueError(f"evidence {kind} must be a string or string array")
-        references = sorted(normalize_decision_strings(values))
+        references = normalize_decision_strings(values)
+        if require_bound_file_evidence and kind in DECISION_FILE_EVIDENCE_KINDS:
+            references = [
+                (
+                    f"{path}{DECISION_FILE_EVIDENCE_SEPARATOR}{digest}"
+                    if digest is not None
+                    else path
+                )
+                for path, digest in (
+                    normalize_decision_file_evidence_reference(
+                        reference,
+                        require_digest=True,
+                    )
+                    for reference in references
+                )
+            ]
+        references = sorted(references)
         if not references:
             raise ValueError(f"evidence {kind} requires at least one reference")
         normalized[kind] = references
@@ -492,11 +844,17 @@ def decision_revision_digest(
     assumptions: Iterable[Any] | None = None,
     evidence: Any = None,
     review_policy: Any = None,
+    invariants: Iterable[Any] | None = None,
+    decision_contract_version: int = 0,
+    contract_documents: Any = None,
 ) -> str:
     """Bind human approval to every authority-bearing field of one revision."""
 
     canonical_verification: list[dict[str, Any]] = []
     for item in normalize_decision_verification(verification):
+        if item.get("schema") == SAFE_VERIFICATION_SCHEMA:
+            canonical_verification.append(safe_verification_definition_material(item))
+            continue
         canonical_verification.append(
             {
                 key: item.get(key)
@@ -514,6 +872,11 @@ def decision_revision_digest(
     canonical_assumptions = _canonical_decision_assumptions_for_digest(assumptions)
     canonical_evidence = _canonical_decision_evidence_for_digest(evidence)
     canonical_review_policy = _canonical_decision_review_policy_for_digest(review_policy)
+    canonical_invariants: list[dict[str, Any]] = []
+    if invariants:
+        from agent_mesh.core.decision_invariants import decision_invariant_revision_material
+
+        canonical_invariants = decision_invariant_revision_material(invariants)
     payload: dict[str, Any] = {
         "decision_id": str(decision_id),
         "human_id": str(human_id),
@@ -539,6 +902,13 @@ def decision_revision_digest(
         payload["evidence"] = canonical_evidence
     if canonical_review_policy:
         payload["review_policy"] = canonical_review_policy
+    if canonical_invariants:
+        payload["invariants"] = canonical_invariants
+    if decision_contract_version == 8:
+        payload["decision_contract_version"] = DECISION_V8_CONTRACT_DISCRIMINATOR
+        payload["contract_documents"] = normalize_decision_contract_documents(
+            [] if contract_documents is None else contract_documents
+        )
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -639,6 +1009,228 @@ def parse_decision_verification_argv(command: str) -> tuple[str, ...]:
     return argv
 
 
+def _normalized_safe_relative_path(value: Any, *, field: str, allow_dot: bool) -> str:
+    path = str(value)
+    if path == "." and allow_dot:
+        return path
+    if (
+        not path
+        or path != path.strip()
+        or "\\" in path
+        or path.startswith("/")
+        or re.match(r"^[A-Za-z]:", path)
+    ):
+        raise DecisionVerificationError(f"{field} must be a normalized repository-relative path")
+    parts = path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise DecisionVerificationError(f"{field} contains an unsafe path segment")
+    return path
+
+
+def normalize_safe_verification_definition(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate one closed, authority-bearing safe verification definition."""
+
+    supplied_fields = set(value)
+    valid_fields = {
+        SAFE_VERIFICATION_FIELDS,
+        SAFE_VERIFICATION_FIELDS | SAFE_VERIFICATION_DERIVED_FIELDS,
+    }
+    if supplied_fields not in valid_fields:
+        missing = sorted(SAFE_VERIFICATION_FIELDS - supplied_fields)
+        extra = sorted(
+            supplied_fields - SAFE_VERIFICATION_FIELDS - SAFE_VERIFICATION_DERIVED_FIELDS
+        )
+        detail = []
+        if missing:
+            detail.append("missing " + ", ".join(missing))
+        if extra:
+            detail.append("unknown " + ", ".join(extra))
+        raise DecisionVerificationError(
+            "safe verification definition fields are invalid: " + "; ".join(detail)
+        )
+    if value.get("schema") != SAFE_VERIFICATION_SCHEMA:
+        raise DecisionVerificationError("safe verification schema is unsupported")
+
+    raw_argv = value.get("argv")
+    if not isinstance(raw_argv, list) or not raw_argv or len(raw_argv) > 256:
+        raise DecisionVerificationError("safe verification argv must be a non-empty string array")
+    argv: list[str] = []
+    for part in raw_argv:
+        if (
+            not isinstance(part, str)
+            or not part
+            or part != part.strip("\x00\r\n")
+            or any(character in part for character in ("\x00", "\r", "\n", "`", "$"))
+        ):
+            raise DecisionVerificationError(
+                "safe verification argv entries must be non-empty literal text without "
+                "interpolation or control characters"
+            )
+        if set(part).issubset(_SHELL_CONTROL_CHARS):
+            raise DecisionVerificationError(
+                f"safe verification argv uses shell control operator {part!r}"
+            )
+        argv.append(part)
+
+    raw_executable = value.get("executable")
+    if not isinstance(raw_executable, Mapping) or set(raw_executable) != {
+        "kind",
+        "path",
+        "sha256",
+    }:
+        raise DecisionVerificationError(
+            "safe verification executable must contain exactly kind, path, and sha256"
+        )
+    executable_kind = str(raw_executable.get("kind") or "")
+    executable_path = str(raw_executable.get("path") or "")
+    if executable_kind == "repository":
+        executable_path = _normalized_safe_relative_path(
+            executable_path, field="safe verification executable.path", allow_dot=False
+        )
+    elif executable_kind == "allowlisted":
+        candidate = Path(executable_path)
+        if not candidate.is_absolute() or executable_path != str(candidate):
+            raise DecisionVerificationError(
+                "allowlisted safe verification executable.path must be absolute"
+            )
+    else:
+        raise DecisionVerificationError(
+            "safe verification executable.kind must be repository or allowlisted"
+        )
+    executable_sha = str(raw_executable.get("sha256") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", executable_sha):
+        raise DecisionVerificationError(
+            "safe verification executable.sha256 must be lowercase SHA-256"
+        )
+    if argv[0] != executable_path:
+        raise DecisionVerificationError(
+            "safe verification argv[0] must equal the pinned executable path"
+        )
+
+    cwd = _normalized_safe_relative_path(
+        value.get("cwd"), field="safe verification cwd", allow_dot=True
+    )
+    raw_environment = value.get("environment_allowlist")
+    if not isinstance(raw_environment, list) or len(raw_environment) > 64:
+        raise DecisionVerificationError(
+            "safe verification environment_allowlist must be a string array"
+        )
+    environment: list[str] = []
+    for raw_name in raw_environment:
+        if not isinstance(raw_name, str) or not _ENVIRONMENT_NAME_RE.fullmatch(raw_name):
+            raise DecisionVerificationError(
+                "safe verification environment_allowlist contains an invalid name"
+            )
+        upper_name = raw_name.upper()
+        if any(marker in upper_name for marker in _CREDENTIAL_NAME_MARKERS):
+            raise DecisionVerificationError(
+                f"safe verification environment variable looks credential-bearing: {raw_name}"
+            )
+        if raw_name in environment:
+            raise DecisionVerificationError(
+                f"safe verification environment variable is duplicated: {raw_name}"
+            )
+        environment.append(raw_name)
+    environment.sort()
+
+    if value.get("credential_policy") != "deny_known_credentials":
+        raise DecisionVerificationError(
+            "safe verification credential_policy must be deny_known_credentials"
+        )
+    network_policy = str(value.get("network_policy") or "")
+    if network_policy not in {"deny", "unrestricted"}:
+        raise DecisionVerificationError(
+            "safe verification network_policy must be deny or unrestricted"
+        )
+    mutation_policy = str(value.get("mutation_policy") or "")
+    if mutation_policy != "tracked_change_set_unchanged":
+        raise DecisionVerificationError(
+            "safe verification mutation_policy must be tracked_change_set_unchanged"
+        )
+
+    timeout_seconds = value.get("timeout_seconds")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int)
+        or not 1 <= timeout_seconds <= SAFE_VERIFICATION_MAX_TIMEOUT_SECONDS
+    ):
+        raise DecisionVerificationError(
+            f"safe verification timeout_seconds must be from 1 to "
+            f"{SAFE_VERIFICATION_MAX_TIMEOUT_SECONDS}"
+        )
+    output_ceiling = value.get("output_ceiling_bytes")
+    if (
+        isinstance(output_ceiling, bool)
+        or not isinstance(output_ceiling, int)
+        or not 1024 <= output_ceiling <= SAFE_VERIFICATION_MAX_OUTPUT_BYTES
+    ):
+        raise DecisionVerificationError(
+            f"safe verification output_ceiling_bytes must be from 1024 to "
+            f"{SAFE_VERIFICATION_MAX_OUTPUT_BYTES}"
+        )
+    raw_exit_codes = value.get("expected_exit_codes")
+    if not isinstance(raw_exit_codes, list) or not raw_exit_codes or len(raw_exit_codes) > 16:
+        raise DecisionVerificationError(
+            "safe verification expected_exit_codes must be a non-empty integer array"
+        )
+    exit_codes: list[int] = []
+    for exit_code in raw_exit_codes:
+        if (
+            isinstance(exit_code, bool)
+            or not isinstance(exit_code, int)
+            or not 0 <= exit_code <= 255
+            or exit_code in exit_codes
+        ):
+            raise DecisionVerificationError(
+                "safe verification expected_exit_codes must contain unique values from 0 to 255"
+            )
+        exit_codes.append(exit_code)
+    exit_codes.sort()
+
+    expected_signal = (
+        f"exit {exit_codes[0]}"
+        if len(exit_codes) == 1
+        else "exit in [" + ", ".join(str(code) for code in exit_codes) + "]"
+    )
+    normalized = {
+        "schema": SAFE_VERIFICATION_SCHEMA,
+        "command": shlex.join(argv),
+        "execution_mode": VERIFICATION_EXECUTION_MODE_SAFE_ARGV_V1,
+        "argv": argv,
+        "executable": {
+            "kind": executable_kind,
+            "path": executable_path,
+            "sha256": executable_sha,
+        },
+        "cwd": cwd,
+        "environment_allowlist": environment,
+        "credential_policy": "deny_known_credentials",
+        "network_policy": network_policy,
+        "timeout_seconds": timeout_seconds,
+        "output_ceiling_bytes": output_ceiling,
+        "mutation_policy": mutation_policy,
+        "expected_exit_codes": exit_codes,
+        "expected_signal": expected_signal,
+    }
+    if SAFE_VERIFICATION_DERIVED_FIELDS.issubset(supplied_fields):
+        mismatches = [
+            field
+            for field in SAFE_VERIFICATION_DERIVED_FIELDS
+            if value.get(field) != normalized[field]
+        ]
+        if mismatches:
+            raise DecisionVerificationError(
+                "safe verification derived fields disagree: " + ", ".join(sorted(mismatches))
+            )
+    return normalized
+
+
+def safe_verification_definition_material(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the closed authored fields from one normalized safe definition."""
+
+    return {key: value[key] for key in sorted(SAFE_VERIFICATION_FIELDS)}
+
+
 def normalize_decision_verification(
     values: Iterable[Any] | None,
     *,
@@ -655,6 +1247,13 @@ def normalize_decision_verification(
     normalized: list[dict[str, Any]] = []
     seen: set[str] = set()
     for value in values or ():
+        if isinstance(value, Mapping) and value.get("schema") is not None:
+            item = normalize_safe_verification_definition(value)
+            command = str(item["command"])
+            if command not in seen:
+                normalized.append(item)
+                seen.add(command)
+            continue
         refuse_legacy_definition = False
         if isinstance(value, Mapping):
             command = str(value.get("command") or "").strip()
@@ -723,6 +1322,37 @@ def normalize_decision_verification(
         normalized.append(item)
         seen.add(command)
     return normalized
+
+
+def decision_verification_from_projection(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Rehydrate one verification while preserving replay-compatible legacy rows."""
+
+    definition_json = row.get("definition_json") if hasattr(row, "get") else None
+    if definition_json is None:
+        try:
+            definition_json = row["definition_json"]
+        except (IndexError, KeyError):
+            definition_json = None
+    if definition_json:
+        try:
+            parsed = json.loads(str(definition_json))
+        except (TypeError, ValueError) as exc:
+            raise DecisionVerificationError(
+                "stored safe verification definition is invalid JSON"
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise DecisionVerificationError(
+                "stored safe verification definition must be an object"
+            )
+        return normalize_safe_verification_definition(parsed)
+    return {
+        "command": str(row["command"]),
+        "execution_mode": str(row["execution_mode"]),
+        "argv": json.loads(str(row["argv_json"])) if row["argv_json"] else None,
+        "expected_signal": str(row["expected_signal"]),
+        "runtime_cost": row["runtime_cost"],
+        "drift_risk": row["drift_risk"],
+    }
 
 
 def decision_completeness_issues(

@@ -53,6 +53,7 @@ Work in a temporary copy or a feature branch first:
 ```bash
 cd ~/your-project
 agent-mesh init --participants human,builder,reviewer \
+  --human-approvers human \
   --default-sender human \
   --default-recipient builder \
   --state-sharing local-only

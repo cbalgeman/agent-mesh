@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,11 +15,19 @@ from agent_mesh.config import load_config
 from agent_mesh.core.chain import verify_chain
 from agent_mesh.core.events import Event, append_event, generate_event_id
 from agent_mesh.core.context_delivery import load_lifecycle_mapping
+from agent_mesh.core.hashing import SENTINEL_PREV_HASH, canonical_json
 from agent_mesh.store.rebuild import (
+    AgentInstanceStopLine,
     DECISION_TRANSITION_INVALID,
     DecisionStopLine,
+    projection_is_current,
     read_event_records,
+    rebuild_all,
+    validate_event_projection,
 )
+from agent_mesh.store.read_model import open_read_model
+from agent_mesh.store.sqlite import connect, set_meta
+from agent_mesh import workbench
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -34,7 +44,16 @@ def _init_project(
     monkeypatch.chdir(root)
     assert (
         mail_cli.main(
-            ["init", "--participants", "human,agent", "--default-sender", "human", "--no-register"]
+            [
+                "init",
+                "--participants",
+                "human,agent",
+                "--human-approvers",
+                "human",
+                "--default-sender",
+                "human",
+                "--no-register",
+            ]
         )
         == 0
     )
@@ -45,6 +64,9 @@ def test_smoke_request_response_and_bounded_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _init_project(tmp_path, monkeypatch, capsys)
+    config = load_config(tmp_path)
+    assert config.decision_approval.human_approvers == ("human",)
+    assert config.decision_approval_authority_mode == "explicit_human_approvers"
 
     assert (
         mail_cli.main(
@@ -65,6 +87,535 @@ def test_smoke_request_response_and_bounded_read(
     assert response_id in packet
     assert "Check the patch." in packet
     assert "No blocker." in packet
+
+
+def test_status_rejects_future_mail_schema_without_mutating_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_project(tmp_path, monkeypatch, capsys)
+    config = load_config(tmp_path)
+    event = Event(
+        event_id="ev_01M2Y7H0000000000000000000",
+        event_seq=1,
+        actor="agent",
+        kind="req_created",
+        entity_id="REQ-20260920T000000Z-AGENT-00001",
+        thread_id="REQ-20260920T000000Z-AGENT-00001",
+        prev_event_hash=SENTINEL_PREV_HASH,
+        payload={
+            "from": "agent",
+            "to": ["human"],
+            "title": "Future mail fixture",
+            "body": "Synthetic public compatibility fixture.",
+            "mail_schema_version": 7,
+        },
+    )
+    config.events_path.write_bytes(canonical_json(event.to_dict()) + b"\n")
+    before = {
+        path.relative_to(config.agent_dir): path.read_bytes()
+        for path in config.agent_dir.rglob("*")
+        if path.is_file()
+    }
+
+    assert q_cli.main(["status"]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "agent-q: unsupported mail schema_version=7\n"
+    after = {
+        path.relative_to(config.agent_dir): path.read_bytes()
+        for path in config.agent_dir.rglob("*")
+        if path.is_file()
+    }
+    assert after == before
+
+
+def test_agent_ruling_public_contract_is_bounded_and_non_governing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_project(tmp_path, monkeypatch, capsys)
+    assert (
+        mail_cli.main(
+            [
+                "instance",
+                "register",
+                "--participant",
+                "agent",
+                "--provider",
+                "test",
+                "--handle",
+                "agent-ruling-public",
+                "--actor",
+                "human",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    scope = {
+        "schema": "agent-mesh.open-request-ruling-scope.v1",
+        "instance_handle": "agent-ruling-public",
+        "allowed_dispositions": ["advice_only"],
+        "targets": [{"kind": "repository_path", "path": "src/example.py"}],
+    }
+    assert (
+        mail_cli.main(
+            [
+                "request",
+                "--to-instance",
+                "agent-ruling-public",
+                "--ruling-scope-json",
+                json.dumps(scope),
+                "Assess one bounded choice",
+                "Return advice; this request grants no execution authority.",
+            ]
+        )
+        == 0
+    )
+    request_id = capsys.readouterr().out.strip()
+    assert q_cli.main(["rulings", "authority", request_id, "--json"]) == 0
+    authority = json.loads(capsys.readouterr().out)
+    content = {
+        "question": "Which local parser boundary is least disruptive?",
+        "ruling": "Reuse the existing projection boundary.",
+        "targets": [{"kind": "repository_path", "path": "src/example.py"}],
+        "reversibility": "fully_reversible",
+        "disposition": "advice_only",
+        "assumptions": ["The projection remains the canonical read surface."],
+        "assumptions_none": False,
+    }
+    assert (
+        mail_cli.main(
+            [
+                "--instance",
+                "agent-ruling-public",
+                "ruling",
+                "record",
+                "--from",
+                "agent",
+                "--request",
+                request_id,
+                "--authority-revision",
+                authority["authority_revision_sha256"],
+                "--operation-key",
+                "public:ruling:1",
+                "--json",
+                json.dumps(content),
+            ]
+        )
+        == 0
+    )
+    ruling_id, revision_sha = capsys.readouterr().out.strip().split("\t")
+    assert ruling_id.startswith("RUL-")
+    assert len(revision_sha) == 64
+
+    assert q_cli.main(["rulings", "show", ruling_id, "--json"]) == 0
+    ruling = json.loads(capsys.readouterr().out)
+    assert ruling["disposition"] == "advice_only"
+    assert ruling["authority_basis"][0]["request_id"] == request_id
+    assert ruling["assumptions"] == [
+        "The projection remains the canonical read surface."
+    ]
+    assert q_cli.main(["refs", "resolve", ruling_id, "--json"]) == 0
+    reference = json.loads(capsys.readouterr().out)["resolutions"][0]
+    assert reference["authority_class"] == "evidence_only"
+    assert "not human approval" in reference["warnings"][0]
+
+    contract = " ".join(
+        (PROJECT_ROOT / "docs" / "domains" / "agent-rulings.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    assert "It is not approval, project policy, a work request" in contract
+    assert "Acknowledge receipt — not approval" in contract
+    assert "Saving creates only a Proposed decision" in contract
+
+
+def test_human_action_configuration_replays_as_human_with_active_instance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_project(tmp_path, monkeypatch, capsys)
+    assert mail_cli.main([
+        "instance", "register", "--participant", "human", "--provider", "test",
+        "--handle", "human-test-session", "--actor", "human",
+    ]) == 0
+    capsys.readouterr()
+    config = load_config(tmp_path)
+    with open_read_model(config) as prefix:
+        assert prefix.conn.execute(
+            "SELECT COUNT(*) FROM agent_instances WHERE participant='human' AND status='active'"
+        ).fetchone()[0] == 1
+        prefix_seq = prefix.event_seq
+
+    configured = workbench.configure_human_actions(
+        tmp_path, enabled=True, recipients=["human"], curators=[],
+        wake={"policy": "off", "budget": {}},
+        expected_revision_sha256="0" * 64, actor="human",
+    )
+    canonical = config.events_path.read_bytes()
+    records = read_event_records(config.events_path)
+    event = records[-1]
+    assert event["event_seq"] == prefix_seq + 1
+    assert event["kind"] == "human_action_configuration_revised"
+    assert event["actor"] == "human"
+    assert not event.get("actor_instance_id")
+    assert event["payload"]["human_source"] == "workbench"
+    assert verify_chain(config.events_path).ok
+
+    # Historical authorship depends on the persisted authority, not today's approvers.
+    changed_config = replace(
+        config,
+        decision_approval=replace(config.decision_approval, human_approvers=("new-human",)),
+    )
+    with open_read_model(changed_config) as snapshot:
+        row = snapshot.conn.execute(
+            "SELECT actor, actor_instance_id FROM human_action_events WHERE event_id=?",
+            (event["event_id"],),
+        ).fetchone()
+        assert row is not None
+        assert dict(row) == {"actor": "human", "actor_instance_id": ""}
+        assert snapshot.conn.execute(
+            "SELECT status FROM agent_instances WHERE participant='human'"
+        ).fetchone()[0] == "active"
+        projected_revision = snapshot.conn.execute(
+            "SELECT revision_sha256 FROM human_action_configuration"
+        ).fetchone()[0]
+        assert projected_revision == configured["configuration"]["revision_sha256"]
+
+    # A stale projection must not turn this Workbench read into a hidden write.
+    # The status is derived from verified canonical state in memory while the
+    # on-disk projection and canonical bytes remain untouched.
+    rebuild_all(config)
+    conn = connect(config.db_path)
+    try:
+        set_meta(conn, "projection_version", "23")
+        conn.commit()
+    finally:
+        conn.close()
+    assert not projection_is_current(config)
+    assert workbench.human_action_configuration_status(tmp_path)["enabled"] is True
+    assert not projection_is_current(config)
+    assert config.events_path.read_bytes() == canonical
+
+    # Both domain discovery and unrelated preflight must read the same new event.
+    assert q_cli.main(["human-actions", "context", "--recipient", "human", "--lane", "review", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["complete"] is True
+    assert q_cli.main(["decisions", "preflight", "--path", "src/example.py", "--json"]) == 0
+    preflight = json.loads(capsys.readouterr().out)
+    assert preflight["complete"] is True
+    assert preflight["repository"]["event_seq"] == event["event_seq"]
+    assert q_cli.main(["backlog", "list"]) == 0
+    capsys.readouterr()
+    assert config.events_path.read_bytes() == canonical
+
+    # Adding an AI identity is never a repair for a directly human-authored event.
+    forged = deepcopy(records)
+    forged[-1]["actor_instance_id"] = next(
+        record["entity_id"] for record in records if record["kind"] == "agent_instance_registered"
+    )
+    with pytest.raises(AgentInstanceStopLine, match="AGENT_INSTANCE_FORBIDDEN_FOR_HUMAN_EVENT"):
+        validate_event_projection(config, forged)
+    unbound = deepcopy(records)
+    del unbound[-1]["payload"]["human_source"]
+    with pytest.raises(AgentInstanceStopLine, match="AGENT_INSTANCE_REQUIRED"):
+        validate_event_projection(config, unbound)
+    future = deepcopy(records)
+    future[-1]["kind"] = "human_action_future_control"
+    future[-1]["payload"]["schema"] = "agent-mesh.human-action.v1"
+    with pytest.raises(AgentInstanceStopLine, match="AGENT_INSTANCE_REQUIRED"):
+        validate_event_projection(config, future)
+
+
+def test_human_action_public_contract_is_opt_in_bounded_and_selector_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_project(tmp_path, monkeypatch, capsys)
+    assert (
+        mail_cli.main(
+            [
+                "instance",
+                "register",
+                "--participant",
+                "agent",
+                "--provider",
+                "test",
+                "--handle",
+                "agent-needs-you",
+                "--actor",
+                "human",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    configured = workbench.configure_human_actions(
+        tmp_path,
+        enabled=True,
+        recipients=["human"],
+        curators=[],
+        wake={"policy": "off", "budget": {}},
+        expected_revision_sha256="0" * 64,
+        actor="human",
+    )
+    config_revision = configured["configuration"]["revision_sha256"]
+    assert (
+        mail_cli.main(
+            [
+                "request",
+                "--to-instance",
+                "agent-needs-you",
+                "Choose one exact boundary",
+                "Compare the already validated options.",
+            ]
+        )
+        == 0
+    )
+    request_id = capsys.readouterr().out.strip()
+    config = load_config(tmp_path)
+    rebuild_all(config)
+    conn = connect(config.db_path)
+    try:
+        body_sha = str(
+            conn.execute(
+                "SELECT body_sha FROM messages WHERE id=?", (request_id,)
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+    assert (
+        mail_cli.main(
+            [
+                "--instance",
+                "agent-needs-you",
+                "human-action",
+                "create",
+                "--from",
+                "agent",
+                "--configuration-revision",
+                config_revision,
+                "--operation-key",
+                "public:human-action:1",
+                "--json",
+                json.dumps(
+                    {
+                        "recipient": "human",
+                        "kind": "choice",
+                        "reason": "One release boundary remains open.",
+                        "ask": "Choose the release boundary.",
+                        "choice_options": [
+                            {
+                                "id": "A",
+                                "label": "Ship",
+                                "description": "Ship the validated boundary.",
+                            },
+                            {
+                                "id": "B",
+                                "label": "Wait",
+                                "description": "Wait for more evidence.",
+                            },
+                        ],
+                        "recommended_choice_id": "A",
+                        "consequence": "The release scope remains open.",
+                        "source_ref": {
+                            "kind": "canonical_reference",
+                            "domain": "request",
+                            "public_id": request_id,
+                            "revision_sha256": body_sha,
+                        },
+                    }
+                ),
+            ]
+        )
+        == 0
+    )
+    action_id, _revision = capsys.readouterr().out.strip().split("\t")
+    assert q_cli.main(["human-actions", "list", "--recipient", "human", "--json"]) == 0
+    queue = json.loads(capsys.readouterr().out)
+    assert queue["items"][0]["id"] == action_id
+    assert queue["items"][0]["attention"]["label"] == "Needs triage"
+    assert queue["items"][0]["choice_options"][0]["id"] == "A"
+    assert queue["items"][0]["recommended_choice_id"] == "A"
+
+    assert q_cli.main(["human-actions", "context", "--recipient", "human", "--json"]) == 2
+    missing_selector = capsys.readouterr()
+    assert missing_selector.out == ""
+    assert "queue was not widened" in missing_selector.err
+    assert (
+        q_cli.main(
+            [
+                "human-actions",
+                "context",
+                "--recipient",
+                "human",
+                "--source",
+                request_id,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    context = json.loads(capsys.readouterr().out)
+    assert context["items"][0]["id"] == action_id
+    assert (
+        q_cli.main(
+            [
+                "human-actions",
+                "context",
+                "--recipient",
+                "human",
+                "--source",
+                request_id,
+                "--changed-since-json",
+                json.dumps(context["cursor"]),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    unchanged = json.loads(capsys.readouterr().out)
+    assert unchanged["freshness"]["status"] == "unchanged"
+    assert unchanged["items"] == []
+
+    contract = " ".join(
+        (PROJECT_ROOT / "docs" / "domains" / "human-actions.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    assert "They are optional and disabled until a human configures them" in contract
+    assert "A text response cannot approve a decision" in contract
+    assert "never widens into the recipient's whole queue" in contract
+
+
+def test_handoff_public_contract_is_bounded_selector_safe_and_non_executing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_project(tmp_path, monkeypatch, capsys)
+    assert (
+        mail_cli.main(
+            [
+                "instance",
+                "register",
+                "--participant",
+                "agent",
+                "--provider",
+                "test",
+                "--handle",
+                "agent-resume-public",
+                "--actor",
+                "human",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        mail_cli.main(
+            [
+                "request",
+                "--to-instance",
+                "agent-resume-public",
+                "Resume one release lane",
+                "Sensitive full body marker must not be copied into the handoff.",
+            ]
+        )
+        == 0
+    )
+    request_id = capsys.readouterr().out.strip()
+    config = load_config(tmp_path)
+    rebuild_all(config)
+    conn = connect(config.db_path)
+    try:
+        body_sha = str(
+            conn.execute(
+                "SELECT body_sha FROM messages WHERE id=?", (request_id,)
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+    reference = {
+        "kind": "canonical_reference",
+        "domain": "request",
+        "public_id": request_id,
+        "revision_sha256": body_sha,
+    }
+    content = {
+        "lane": "release",
+        "objective": "Finish the exact release gates.",
+        "verified_completed_summary": "The source request exists; no gate is claimed complete.",
+        "verified_completed": [],
+        "stop_line": "No push or publication occurred.",
+        "open_questions": ["Does the focused gate pass?"],
+        "next_safe_action": "Run the exact focused gate.",
+        "refs": [reference],
+        "assumptions": [],
+        "risks": [],
+        "unverified_notes": ["The focused gate has not run."],
+        "supersedes": "",
+    }
+    assert (
+        mail_cli.main(
+            [
+                "--instance",
+                "agent-resume-public",
+                "handoff",
+                "write",
+                "--from",
+                "agent",
+                "--operation-key",
+                "public:handoff:1",
+                "--json",
+                json.dumps(content),
+            ]
+        )
+        == 0
+    )
+    handoff_id, revision_sha = capsys.readouterr().out.strip().split("\t")
+    assert handoff_id.startswith("HOF-")
+    assert len(revision_sha) == 64
+
+    assert q_cli.main(["handoff", "list", "--json"]) == 2
+    missing_selector = capsys.readouterr()
+    assert missing_selector.out == ""
+    assert "repository-wide context was not returned" in missing_selector.err
+    assert q_cli.main(["handoff", "list", "--lane", "release", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["items"][0]["id"] == handoff_id
+
+    assert q_cli.main(["handoff", "read", handoff_id, "--json"]) == 0
+    resumed_text = capsys.readouterr().out
+    resumed = json.loads(resumed_text)
+    assert resumed["handoff"]["verified_completed_summary"] == (
+        "The source request exists; no gate is claimed complete."
+    )
+    assert resumed["freshness"]["store"] == "current"
+    assert resumed["size"]["bytes"] == len(resumed_text.encode("utf-8"))
+    assert resumed["size"]["estimated_tokens"] <= 3000
+    assert resumed["size"]["bytes"] <= 16 * 1024
+    assert "Sensitive full body marker" not in resumed_text
+
+    assert q_cli.main(["refs", "resolve", handoff_id, "--json"]) == 0
+    resolution = json.loads(capsys.readouterr().out)["resolutions"][0]
+    assert resolution["authority_class"] == "context_only"
+    assert "does not dispatch" in resolution["warnings"][0]
+
+    contract = " ".join(
+        (PROJECT_ROOT / "docs" / "domains" / "handoffs.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    assert "It is not a transcript summary, a new request" in contract
+    assert "missing or invalid selector never widens into a repository dump" in contract
+    assert "does not dispatch an agent" in contract
 
 
 def test_decision_hook_returns_complete_empty_context(
@@ -120,6 +671,78 @@ def test_context_budget_is_report_only_and_machine_readable(
     assert (tmp_path / ".agent-mesh" / "events.jsonl").read_bytes() == before
 
 
+def test_structured_decision_invariants_are_bounded_private_and_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_project(tmp_path, monkeypatch, capsys)
+    created = workbench.create_decision(
+        tmp_path,
+        human_id="D011",
+        title="Keep public invariant retrieval bounded",
+        tier="architecture_contract",
+        owner="human",
+        applicability_scope="paths",
+        affected_code_globs=["src/**/*.py"],
+        required_checks=["public-invariant-contract"],
+        verification=["python -m pytest tests/public/test_public_contract.py"],
+        invariants=[
+            {
+                "invariant_id": "bounded-current-rules",
+                "rule": "Current Rules returns only the explicitly selected scope.",
+                "pinned_by": [
+                    {"kind": "required_check", "check": "public-invariant-contract"}
+                ],
+            }
+        ],
+        actor="human",
+    )
+    assert created["decision"]["complete_for_acceptance"] is True
+    before = (tmp_path / ".agent-mesh" / "events.jsonl").read_bytes()
+
+    assert (
+        q_cli.main(
+            [
+                "decisions",
+                "rules",
+                "--path",
+                "src/example.py",
+                "--include-proposed",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    projection = json.loads(capsys.readouterr().out)
+    assert projection["schema"] == "agent-mesh.decision-invariant-projection.v1"
+    assert projection["complete"] is True
+    assert projection["repository"]["privacy_class"] == "project_private"
+    assert projection["items"][0]["status"] == "proposed"
+    assert projection["items"][0]["effective_enforcement"] == "none"
+    assert projection["items"][0]["logical_identity"] == {
+        "decision_human_id": "D011",
+        "invariant_id": "bounded-current-rules",
+    }
+    assert (tmp_path / ".agent-mesh" / "events.jsonl").read_bytes() == before
+
+    contract = " ".join(
+        (PROJECT_ROOT / "docs" / "domains" / "decision-invariants.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    privacy = " ".join(
+        (PROJECT_ROOT / "docs" / "privacy.md").read_text(encoding="utf-8").split()
+    )
+    assert "not an independent authority object" in contract
+    assert "Exit `0` is the only consumable result" in contract
+    assert "--include-proposed" in contract and "non-enforcing" in contract
+    assert "agent-mesh.decision-verification.v1" in contract
+    assert "network_policy=\"deny\"" in contract
+    assert "Structured decision invariants" in privacy
+    assert "generated compatibility file follows" in privacy
+
+
 def test_patch_upgrade_bootstraps_instances_and_persists_import_aware_adoption(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -132,6 +755,8 @@ def test_patch_upgrade_bootstraps_instances_and_persists_import_aware_adoption(
                 "init",
                 "--participants",
                 "human,agent",
+                "--human-approvers",
+                "human",
                 "--default-sender",
                 "agent",
                 "--default-recipient",
@@ -222,7 +847,21 @@ def test_builtin_context_mapping_is_available_without_checkout_example_path(
     result = json.loads(capsys.readouterr().out)
     assert result["context_delivery"]["fixture"]["runtime_family"] == "generic-local"
     assert result["context_delivery"]["verification"]["capabilities"] == []
-    assert len(result["protocols"]) == 8
+    assert result["protocols"] == []
+    assert result["protocol_discovery"] == {
+        "included": False,
+        "count": 14,
+        "argv": ["agent-q", "context", "bootstrap", "--full"],
+    }
+    assert (
+        q_cli.main(
+            ["context", "bootstrap", "--builtin-mapping", "generic-local", "--full"]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert len(result["protocols"]) == 14
+    assert {"checkpoint_save", "checkpoint_resume", "human_action_context", "agent_rulings", "decision_rules"} <= {item["protocol_id"] for item in result["protocols"]}
 
 
 def test_reference_resolution_returns_canonical_title_status_and_revision(
@@ -447,6 +1086,8 @@ def test_privacy_defaults_and_git_shared_allowlist(
                 "init",
                 "--participants",
                 "human,agent",
+                "--human-approvers",
+                "human",
                 "--state-sharing",
                 "git-shared",
                 "--no-register",
@@ -480,7 +1121,11 @@ def test_privacy_defaults_and_git_shared_allowlist(
     )
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     normalized_readme = " ".join(readme.split())
-    assert "Development provenance is tracked by decision `D008`" in normalized_readme
+    assert (
+        "no automatic redaction, deletion, retention enforcement, or privacy-reviewed export command"
+        in normalized_readme
+    )
+    assert "Do not record credentials or unnecessary personal information." in normalized_readme
     assert "Unregistration removes machine-local Workbench information" in normalized_readme
     assert "projects unregister` CLI has no non-interactive bypass" in normalized_readme
     assert "agents must not invoke lower-level registry writers" in normalized_readme
@@ -524,11 +1169,17 @@ def test_supervised_workbench_restart_public_contract_is_bounded_and_truthful() 
     assert "service repair" in readme
     assert "drains already-admitted POSTs for at most ten seconds" in readme
     assert "A pre-endpoint, offline, broken, uninstalled, manual" in readme
-    assert "Verified on 2026-09-01" in readme
-    assert "Windows relaunch remains unverified" in readme
+    assert "supervisor recovery after exit `75` was verified on macOS" in readme
+    assert "Recovery on Linux remains unverified" in readme
+    assert "Windows can render a Task Scheduler definition" in readme
+    assert (
+        "Service activation refuses before changing files or invoking Task Scheduler" in readme
+    )
     assert "polls health at most 45 times over 90 seconds" in adoption
     assert "does not retry an indeterminate POST" in adoption
-    assert "Verified on 2026-09-01" in adoption
+    assert "Installed-supervisor recovery after exit `75` was verified on macOS" in adoption
+    assert "Recovery on Linux remains unverified" in adoption
+    assert "activation refuses before changing files or invoking Task Scheduler" in adoption
     assert "Reopening the unmarked bookmark is a new direct user action" in adoption
 
 

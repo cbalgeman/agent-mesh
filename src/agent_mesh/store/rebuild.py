@@ -6,16 +6,28 @@ import hashlib
 import json
 import re
 import sqlite3
-from dataclasses import dataclass
+import sys
+import threading
+import time
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from agent_mesh.config import (
     AgentMeshConfig,
     config_from_agent_dir,
     ensure_project_dirs,
     load_config,
+)
+from agent_mesh.core.external_native_attribution import (
+    EXTERNAL_NATIVE_ATTRIBUTION_EVENT_KINDS,
+    ExternalNativeAttributionProjection,
+    ExternalNativeAttributionRevision,
+    apply_external_native_attribution_event,
+    validate_external_native_attribution_actor_context,
+    validate_external_native_attribution_event,
 )
 from agent_mesh.core.agent_instances import (
     INSTANCE_ADAPTER_TRUST_SOURCES,
@@ -34,6 +46,47 @@ from agent_mesh.core.agent_instances import (
     validate_actor_shadow,
     validate_external_session_ref_digest,
 )
+from agent_mesh.core.agent_notifications import (
+    AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS,
+    AGENT_OUTCOME_NOTIFICATION_RECEIPT_STATE,
+    AgentNotificationError,
+    build_agent_outcome_notification_delivery_digest,
+    derive_agent_outcome_notification,
+    validate_agent_outcome_notification_receipt_event,
+)
+from agent_mesh.core.agent_rulings import (
+    AGENT_RULING_EVENT_KINDS,
+    AGENT_RULING_SCHEMA,
+    AgentRulingSchemaError,
+    AgentRulingStopLine,
+    normalize_request_ruling_scope,
+    request_ruling_scope_revision,
+    target_identity,
+    utc_is_expired,
+    validate_agent_ruling_event,
+)
+from agent_mesh.core.backlog_attention import (
+    BacklogAttentionError,
+    backlog_status_is_terminal,
+    normalize_backlog_human_attention,
+)
+from agent_mesh.core.backlog_tracking import (
+    BACKLOG_TRACKING_EVENT_KIND,
+    BacklogTrackingError,
+    normalize_backlog_tracking_payload,
+    reduce_backlog_tracking,
+)
+from agent_mesh.core.backlog_referrals_v2 import (
+    ACTION_LINK,
+    BACKLOG_REFERRAL_V2_EVENT_KINDS,
+    SOURCE_COMPLETION_EVENT_KIND,
+    SOURCE_INTENT_EVENT_KIND,
+    TARGET_CREATE_EVENT_KIND,
+    BacklogReferralV2Error,
+    parse_source_completion_receipt,
+    parse_source_intent,
+    validate_target_event_replay,
+)
 from agent_mesh.core.decision_schema import (
     DECISION_IN_FORCE_TIERS,
     DECISION_BODY_FORMAT_GENERATED_V1,
@@ -43,26 +96,77 @@ from agent_mesh.core.decision_schema import (
     decision_applicability_issues,
     decision_current_revision_events,
     decision_body_format_for_proposal,
+    decision_review_progress,
     enforcement_for_tier,
     is_valid_decision_tier,
     normalize_decision_assumptions,
+    normalize_decision_contract_documents,
     normalize_decision_evidence,
     normalize_decision_review_policy,
     normalize_decision_verification,
+    parse_decision_contract_version,
     parse_generated_decision_body,
     read_verified_decision_body,
+    safe_verification_definition_material,
+    validate_decision_file_evidence_revision_reason,
 )
 from agent_mesh.core.decision_projection import decision_revision_sha_from_projection
+from agent_mesh.core.decision_invariants import (
+    DECISION_INVARIANT_ACTIVATION_EVENT,
+    DECISION_INVARIANT_ACTIVATION_META_KEY,
+    DECISION_INVARIANT_SCHEMA,
+    DecisionInvariantError,
+    invariant_contract_activation,
+    invariant_contract_self_check,
+    normalize_decision_invariants,
+    normalize_invariant_activation_payload,
+)
+from agent_mesh.core.decision_import_triage import (
+    DecisionImportTriageError,
+    normalize_import_batch_id,
+)
 from agent_mesh.core.dispatch_schema import (
     DISPATCH_EVENT_KINDS,
     DispatchSchemaError,
+    classify_review_independence,
     validate_dispatch_payload,
 )
-from agent_mesh.core.events import Event, utc_now
+from agent_mesh.core.governing_delivery_schema import (
+    GoverningDeliveryError,
+    validate_governing_delivery_payload,
+)
+from agent_mesh.core.events import Event, require_supported_mail_schema, utc_now
 from agent_mesh.core.hashing import canonical_json, hash_event_line
+from agent_mesh.core.chain import verify_chain_bytes
 from agent_mesh.core.human_authority import (
     has_persisted_direct_human_authority,
     is_direct_human_control_event,
+)
+from agent_mesh.core.human_actions import (
+    ATTENTION_CODES,
+    EMPTY_REVISION_SHA256,
+    HUMAN_ACTION_BLOCKER_ITEM_SHAPE,
+    HUMAN_ACTION_EVENT_KINDS,
+    maintenance_clarification_suffix,
+    maintenance_role_eligibility,
+    HUMAN_ACTION_SCHEMA,
+    HUMAN_ACTION_SCHEMA_V2,
+    HUMAN_ACTION_SCHEMA_V3,
+    HUMAN_ACTION_RESPONSE_SCHEMA_V3,
+    HumanActionSchemaError,
+    HumanActionStopLine,
+    human_action_curation_revision_sha256,
+    normalize_human_action_delegation,
+    validate_human_action_event,
+)
+from agent_mesh.core.handoff import (
+    HANDOFF_CONTENT_FIELDS,
+    HANDOFF_CONTEXT_FIELDS,
+    HANDOFF_EVENT_KINDS,
+    HandoffSchemaError,
+    HandoffStopLine,
+    handoff_authored_sha256,
+    validate_handoff_event,
 )
 from agent_mesh.core.provenance import (
     body_authority_for_payload,
@@ -70,6 +174,7 @@ from agent_mesh.core.provenance import (
     confidence_value,
     validate_event_provenance,
 )
+from agent_mesh.core.request_lifecycle import validate_request_hygiene_payload
 from agent_mesh.core.workflow_origin import (
     ProjectedWorkflowOrigin,
     project_workflow_origin,
@@ -83,15 +188,23 @@ from agent_mesh.store.sqlite import (
     json_dumps,
     json_loads,
     reset_schema,
+    resolve_agent_instance,
     resolve_decision,
     set_last_event_seq,
     set_meta,
+)
+from agent_mesh.store.governing_delivery import (
+    GoverningDeliveryReplayError,
+    project_governing_delivery_evidence,
 )
 
 # Bump this whenever replay semantics change in a way that requires existing
 # SQLite projections to be regenerated. Event-log equality alone cannot detect
 # a package upgrade that changes how historical events are interpreted.
-PROJECTION_VERSION = "16"
+PROJECTION_VERSION = "41"
+_TRACE_HUMAN_RESPONSE_REBUILD: ContextVar[bool] = ContextVar(
+    "agent_mesh_human_response_rebuild_trace", default=False
+)
 
 DECISION_PARENT_MISSING = "DECISION_PARENT_MISSING"
 DECISION_SUPERSEDE_TARGET_INVALID = "DECISION_SUPERSEDE_TARGET_INVALID"
@@ -180,6 +293,7 @@ DECISION_EVENT_KINDS = {
     "decision_check_failed",
     "decision_drift_detected",
     "decision_verification_recorded",
+    DECISION_INVARIANT_ACTIVATION_EVENT,
 }
 
 
@@ -264,23 +378,111 @@ def validate_decision_proposal_identity(
 
 
 def _decision_contract_version(payload: dict[str, Any]) -> int:
-    raw = payload.get("decision_contract_version")
-    if raw is None or raw == "":
-        return 0
-    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+    try:
+        return parse_decision_contract_version(payload.get("decision_contract_version"))
+    except ValueError as exc:
+        raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
+
+
+_V8_PROPOSAL_FIELDS = frozenset(
+    {
+        "decision_contract_version",
+        "contract_documents",
+        "human_id",
+        "aliases",
+        "title",
+        "tier",
+        "applicability_scope",
+        "context",
+        "decision",
+        "rejected_alternatives",
+        "consequences",
+        "affected_code_globs",
+        "exemptions",
+        "generated_artifact_paths",
+        "assumptions",
+        "invariants",
+        "evidence",
+        "supersedes",
+        "owner",
+        "review_policy",
+        "required_checks",
+        "verification",
+        "tags",
+        "body_sha",
+        "body_path",
+        "body_bytes",
+        "body_format",
+        "import_batch_id",
+        "legacy_markdown_body",
+        "legacy_body_source",
+        "enforcement_mode",
+        "write_operation",
+    }
+)
+_V8_UPDATE_PAYLOAD_FIELDS = frozenset(
+    {
+        "decision_contract_version",
+        "decision_id",
+        "reason",
+        "change_kind",
+        "fields_changed",
+        "write_operation",
+    }
+)
+_V8_UPDATE_FIELDS = frozenset(
+    {
+        "human_id",
+        "title",
+        "tier",
+        "applicability_scope",
+        "owner",
+        "context",
+        "decision",
+        "body_sha",
+        "body_path",
+        "body_bytes",
+        "body_format",
+        "affected_code_globs",
+        "exemptions",
+        "generated_artifact_paths",
+        "required_checks",
+        "verification",
+        "tags",
+        "assumptions",
+        "evidence",
+        "review_policy",
+        "invariants",
+        "contract_documents",
+        "status",
+        "rejected_alternatives",
+        "consequences",
+    }
+)
+_V8_ACCEPTANCE_FIELDS = frozenset(
+    {
+        "decision_contract_version",
+        "decision_id",
+        "accepted_by",
+        "notes",
+        "approval_source",
+        "approved_utc",
+        "approved_body_sha",
+        "approved_revision_sha",
+        "approval_authority_mode",
+        "approval_authority_revision",
+        "review_gate",
+        "workbench_command",
+    }
+)
+
+
+def _reject_unknown_v8_fields(values: Mapping[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(set(values) - allowed)
+    if unknown:
         raise DecisionStopLine(
-            DECISION_METADATA_INVALID, "decision_contract_version must be an integer"
+            DECISION_METADATA_INVALID, "unknown V8 fields: " + ", ".join(unknown)
         )
-    if isinstance(raw, str) and not raw.isdigit():
-        raise DecisionStopLine(
-            DECISION_METADATA_INVALID, "decision_contract_version must be an integer"
-        )
-    version = int(raw)
-    if version < 0:
-        raise DecisionStopLine(
-            DECISION_METADATA_INVALID, "decision_contract_version must not be negative"
-        )
-    return version
 
 
 def _validate_v5_string_arrays(
@@ -342,7 +544,57 @@ def validate_decision_event(
 
     if kind not in DECISION_EVENT_KINDS:
         raise ValueError(f"not a decision lifecycle event: {kind}")
+    if kind == DECISION_INVARIANT_ACTIVATION_EVENT:
+        try:
+            activation = normalize_invariant_activation_payload(payload)
+        except DecisionInvariantError as exc:
+            raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
+        if entity_id != DECISION_INVARIANT_SCHEMA or thread_id != DECISION_INVARIANT_SCHEMA:
+            raise DecisionStopLine(
+                DECISION_IDENTITY_MISMATCH,
+                "invariant activation must use the invariant schema as entity and thread",
+            )
+        if activation["activated_by"] != actor or activation["activated_utc"] != occurred_utc:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "invariant activation actor and timestamp must match the event envelope",
+            )
+        if participants is not None and actor not in set(participants):
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                f"invariant activation actor {actor!r} is not direct human authority",
+            )
+        if (
+            participants is not None
+            and activation["contract_check_sha256"] != invariant_contract_self_check()
+        ):
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "invariant activation does not bind the installed contract self-check",
+            )
+        if invariant_contract_activation(conn) is not None:
+            raise DecisionStopLine(
+                DECISION_TRANSITION_INVALID, "decision invariant V1 is already activated"
+            )
+        return DECISION_INVARIANT_SCHEMA
     if kind == "decision_proposed":
+        contract_version = _decision_contract_version(payload)
+        if contract_version == 8:
+            _reject_unknown_v8_fields(payload, _V8_PROPOSAL_FIELDS)
+            if "contract_documents" not in payload:
+                raise DecisionStopLine(
+                    DECISION_METADATA_INVALID,
+                    "contract_documents is required for agent-mesh.decision.v8",
+                )
+            try:
+                normalize_decision_contract_documents(payload["contract_documents"])
+            except ValueError as exc:
+                raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
+        elif "contract_documents" in payload:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "contract_documents requires agent-mesh.decision.v8",
+            )
         human_id = str(payload.get("human_id") or "")
         if entity_id != thread_id or not entity_id.startswith("dec_"):
             raise DecisionStopLine(
@@ -383,7 +635,7 @@ def validate_decision_event(
                 raise DecisionStopLine(DECISION_SUPERSEDE_TARGET_INVALID, str(supersedes))
             _ensure_supersede_target_valid(conn, predecessor)
             _ensure_no_supersede_cycle(conn, predecessor, entity_id)
-        if _decision_contract_version(payload) >= 5:
+        if contract_version >= 5:
             _validate_v5_string_arrays(payload, required=True)
             for field_name in ("assumptions", "evidence", "review_policy"):
                 if field_name not in payload:
@@ -396,6 +648,7 @@ def validate_decision_event(
                 normalize_decision_evidence(
                     payload.get("evidence", {}),
                     allow_extensions=participants is None,
+                    require_bound_file_evidence=_decision_contract_version(payload) >= 7,
                 )
                 normalize_decision_review_policy(
                     payload.get("review_policy", {}),
@@ -413,6 +666,21 @@ def validate_decision_event(
             )
             if issues:
                 raise DecisionStopLine(DECISION_METADATA_INVALID, "; ".join(issues))
+        if contract_version >= 6:
+            if "invariants" not in payload:
+                raise DecisionStopLine(
+                    DECISION_METADATA_INVALID,
+                    "invariants is required for decision_contract_version=6",
+                )
+            try:
+                normalize_decision_invariants(payload.get("invariants", []))
+            except DecisionInvariantError as exc:
+                raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
+        if "import_batch_id" in payload and _decision_contract_version(payload) >= 5:
+            try:
+                normalize_import_batch_id(payload.get("import_batch_id"))
+            except DecisionImportTriageError as exc:
+                raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
         return entity_id
 
     dec_ulid = resolve_decision(conn, entity_id)
@@ -435,17 +703,43 @@ def validate_decision_event(
     if row is None:
         raise DecisionStopLine(DECISION_PARENT_MISSING, dec_ulid)
     status = str(row["status"])
+    event_contract_version = _decision_contract_version(payload)
+    current_contract_version = int(row["contract_version"] or 0)
+    if event_contract_version == 8:
+        if kind == "decision_accepted":
+            _reject_unknown_v8_fields(payload, _V8_ACCEPTANCE_FIELDS)
+        elif kind not in {"decision_metadata_updated"}:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                f"agent-mesh.decision.v8 is unsupported for {kind}",
+            )
+    if kind in {"decision_accepted", "decision_metadata_updated"}:
+        if current_contract_version == 8 and event_contract_version != 8:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "agent-mesh.decision.v8 is required for this decision revision",
+            )
     if status in DECISION_TERMINAL_STATUSES and kind in DECISION_MUTATING_EVENT_KINDS:
         raise DecisionStopLine(
             DECISION_TRANSITION_INVALID, f"{kind} cannot mutate {dec_ulid} while {status}"
         )
 
     if kind == "decision_accepted":
-        contract_version = _decision_contract_version(payload)
+        contract_version = event_contract_version
         if int(row["contract_version"] or 0) >= 5 and contract_version < 5:
             raise DecisionStopLine(
                 DECISION_METADATA_INVALID,
                 "decision_contract_version=5 is required to accept this decision revision",
+            )
+        if int(row["contract_version"] or 0) >= 6 and contract_version < 6:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "decision_contract_version=6 is required to accept this decision revision",
+            )
+        if int(row["contract_version"] or 0) >= 7 and contract_version < 7:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "decision_contract_version=7 is required to accept this decision revision",
             )
         if contract_version >= 5:
             accepted_by = str(payload.get("accepted_by") or "").strip()
@@ -516,7 +810,7 @@ def validate_decision_event(
                         "approval authority binding does not match current configuration",
                     )
             legacy_revision_sha = ""
-            if participants is None:
+            if participants is None and current_contract_version < 8:
                 legacy_revision_sha = decision_revision_sha_from_projection(
                     conn,
                     row,
@@ -556,6 +850,20 @@ def validate_decision_event(
                 raise DecisionStopLine(
                     DECISION_METADATA_INVALID,
                     f"reviewer {accepted_by!r} already approved this revision",
+                )
+        if invariant_contract_activation(conn) is not None and str(row["tier"]) in {
+            "production_invariant",
+            "compliance_security",
+        }:
+            invariant_count = conn.execute(
+                "SELECT COUNT(*) AS count FROM decision_invariants WHERE dec_ulid=?",
+                (dec_ulid,),
+            ).fetchone()
+            if invariant_count is None or int(invariant_count["count"] or 0) < 1:
+                raise DecisionStopLine(
+                    DECISION_METADATA_INVALID,
+                    "post-activation production_invariant and compliance_security approvals "
+                    "require at least one structured invariant",
                 )
         if status != "proposed":
             raise DecisionStopLine(
@@ -664,6 +972,9 @@ def _validate_decision_metadata_update(
     *,
     participants: Iterable[str] | None = None,
 ) -> None:
+    contract_version = _decision_contract_version(payload)
+    if contract_version == 8:
+        _reject_unknown_v8_fields(payload, _V8_UPDATE_PAYLOAD_FIELDS)
     fields = payload.get("fields_changed")
     if not isinstance(fields, dict) or not fields:
         raise DecisionStopLine(
@@ -680,6 +991,24 @@ def _validate_decision_metadata_update(
     if malformed is not None:
         raise DecisionStopLine(
             DECISION_METADATA_INVALID, f"{malformed} must contain [old, new] values"
+        )
+    if contract_version == 8:
+        _reject_unknown_v8_fields(fields, _V8_UPDATE_FIELDS)
+        current_version = int(row["contract_version"] or 0)
+        if current_version < 8 and "contract_documents" not in fields:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "upgrading to agent-mesh.decision.v8 requires contract_documents",
+            )
+        if "contract_documents" in fields:
+            try:
+                normalize_decision_contract_documents(fields["contract_documents"][1])
+            except ValueError as exc:
+                raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
+    elif "contract_documents" in fields:
+        raise DecisionStopLine(
+            DECISION_METADATA_INVALID,
+            "contract_documents requires agent-mesh.decision.v8",
         )
 
     status = str(row["status"])
@@ -724,7 +1053,7 @@ def _validate_decision_metadata_update(
     if tier_change is not None and not str(tier_change[1]).strip():
         raise DecisionStopLine(DECISION_METADATA_INVALID, "tier must not be empty")
 
-    if _decision_contract_version(payload) >= 5:
+    if contract_version >= 5:
         changed_values = {
             field_name: old_new[1]
             for field_name, old_new in fields.items()
@@ -738,6 +1067,7 @@ def _validate_decision_metadata_update(
                 normalize_decision_evidence(
                     changed_values["evidence"],
                     allow_extensions=participants is None,
+                    require_bound_file_evidence=_decision_contract_version(payload) >= 7,
                 )
             if "review_policy" in changed_values:
                 normalize_decision_review_policy(
@@ -782,6 +1112,58 @@ def _validate_decision_metadata_update(
         )
         if issues:
             raise DecisionStopLine(DECISION_METADATA_INVALID, "; ".join(issues))
+        if _decision_contract_version(payload) >= 7:
+            current_evidence: dict[str, list[str]] = {}
+            for item in conn.execute(
+                "SELECT evidence_kind, ref_value FROM decision_evidence "
+                "WHERE dec_ulid=? ORDER BY evidence_kind, ref_value",
+                (dec_ulid,),
+            ):
+                current_evidence.setdefault(str(item["evidence_kind"]), []).append(
+                    str(item["ref_value"])
+                )
+            effective_evidence = changed_values.get("evidence", current_evidence)
+            try:
+                normalize_decision_evidence(
+                    effective_evidence,
+                    allow_extensions=True,
+                    require_bound_file_evidence=True,
+                )
+                validate_decision_file_evidence_revision_reason(
+                    current_evidence,
+                    effective_evidence,
+                    str(payload.get("reason") or ""),
+                )
+            except ValueError as exc:
+                raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
+    if _decision_contract_version(payload) >= 6 and "invariants" in changed_values:
+        try:
+            next_invariants = normalize_decision_invariants(changed_values["invariants"])
+        except DecisionInvariantError as exc:
+            raise DecisionStopLine(DECISION_METADATA_INVALID, str(exc)) from exc
+        current_ids = {
+            str(item["invariant_id"])
+            for item in conn.execute(
+                "SELECT invariant_id FROM decision_invariants WHERE dec_ulid=?", (dec_ulid,)
+            )
+        }
+        historical_ids = {
+            str(item["invariant_id"])
+            for item in conn.execute(
+                "SELECT invariant_id FROM decision_invariant_identities WHERE dec_ulid=?",
+                (dec_ulid,),
+            )
+        }
+        reused = sorted(
+            item["invariant_id"]
+            for item in next_invariants
+            if item["invariant_id"] in historical_ids and item["invariant_id"] not in current_ids
+        )
+        if reused:
+            raise DecisionStopLine(
+                DECISION_METADATA_INVALID,
+                "removed invariant IDs may not be reused: " + ", ".join(reused),
+            )
 
 
 class DispatchStopLine(RuntimeError):
@@ -821,17 +1203,17 @@ def diagnose_decision_replay(
     *,
     records: Iterable[dict[str, Any]],
 ) -> DecisionReplayDiagnostic:
-    """Replay in memory and identify the first decision stop-line without mutations."""
+    """Replay in memory and identify the first supported stop-line without mutations."""
 
     replay_records = list(records)
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
         initialize_schema(conn)
         for index, record in enumerate(replay_records):
             try:
                 apply_record(record, config, conn=conn, require_next=True)
-            except DecisionStopLine as exc:
+            except (DecisionStopLine, HandoffStopLine) as exc:
                 return DecisionReplayDiagnostic(
                     valid_events=index,
                     total_events=len(replay_records),
@@ -920,16 +1302,44 @@ def rebuild_all(
     *,
     start: str | Path | None = None,
 ) -> RebuildResult:
+    trace_response = _TRACE_HUMAN_RESPONSE_REBUILD.get()
+    started_at = time.monotonic() if trace_response else 0.0
     cfg = config or load_config(start)
+    captured = cfg.events_path.read_bytes() if cfg.events_path.exists() else b""
+    records = _records_from_bytes(captured)
+    parsed_at = time.monotonic() if trace_response else 0.0
+    try:
+        reduce_backlog_tracking(records)
+    except BacklogTrackingError as exc:
+        raise ValueError(str(exc)) from exc
+    has_governing_v2 = any(
+        record.get("kind") == "dispatch_policy_frozen"
+        and isinstance(record.get("payload"), dict)
+        and (
+            record["payload"].get("contract_version") == "dispatch.v2"
+            or any(str(key).startswith("governing_") for key in record["payload"])
+        )
+        for record in records
+    )
+    if has_governing_v2:
+        chain = verify_chain_bytes(captured)
+        if not chain.ok:
+            raise DispatchStopLine(
+                "GOVERNING_DELIVERY_CHAIN_INVALID", chain.error or "canonical chain invalid"
+            )
+    validated_at = time.monotonic() if trace_response else 0.0
     ensure_project_dirs(cfg)
     conn = connect(cfg.db_path)
     try:
+        connected_at = time.monotonic() if trace_response else 0.0
         conn.execute("BEGIN IMMEDIATE")
+        transaction_started_at = time.monotonic() if trace_response else 0.0
         event_count = 0
         last_seq = 0
         try:
             reset_schema(conn, preserve_transaction=True)
-            for record in read_event_records(cfg.events_path):
+            reset_at = time.monotonic() if trace_response else 0.0
+            for record in records:
                 apply_record(
                     record,
                     cfg,
@@ -939,12 +1349,33 @@ def rebuild_all(
                 )
                 event_count += 1
                 last_seq = int(record["event_seq"])
-            source_log_sha256 = file_sha256(cfg.events_path)
+            replayed_at = time.monotonic() if trace_response else 0.0
+            source_log_sha256 = (
+                hashlib.sha256(captured).hexdigest()
+                if has_governing_v2
+                else file_sha256(cfg.events_path)
+            )
             set_meta(conn, "events_jsonl_sha", source_log_sha256)
             set_meta(conn, "projection_version", PROJECTION_VERSION)
             table_hashes = table_hashes_for_connection(conn)
             schema_sha256 = schema_sha256_for_connection(conn)
+            hashed_at = time.monotonic() if trace_response else 0.0
             conn.commit()
+            if trace_response:
+                committed_at = time.monotonic()
+                print(
+                    "workbench-human-response-rebuild "
+                    f"parse_ms={(parsed_at - started_at) * 1000:.1f} "
+                    f"validate_ms={(validated_at - parsed_at) * 1000:.1f} "
+                    f"connect_ms={(connected_at - validated_at) * 1000:.1f} "
+                    f"begin_ms={(transaction_started_at - connected_at) * 1000:.1f} "
+                    f"reset_ms={(reset_at - transaction_started_at) * 1000:.1f} "
+                    f"replay_ms={(replayed_at - reset_at) * 1000:.1f} "
+                    f"hash_ms={(hashed_at - replayed_at) * 1000:.1f} "
+                    f"commit_ms={(committed_at - hashed_at) * 1000:.1f} "
+                    f"events={event_count}",
+                    file=sys.stderr,
+                )
         except BaseException:
             conn.rollback()
             raise
@@ -956,6 +1387,195 @@ def rebuild_all(
         )
     finally:
         conn.close()
+
+
+def validated_memory_projection(config: AgentMeshConfig) -> tuple[sqlite3.Connection, RebuildResult]:
+    """Replay canonical history without holding a write transaction on the live DB.
+
+    The caller owns the project mail lock and must compare the returned hashes
+    with the durable projection before using it for append validation.
+    """
+    captured = config.events_path.read_bytes() if config.events_path.exists() else b""
+    records = _records_from_bytes(captured)
+    try:
+        reduce_backlog_tracking(records)
+    except BacklogTrackingError as exc:
+        raise ValueError(str(exc)) from exc
+    has_governing_v2 = any(
+        record.get("kind") == "dispatch_policy_frozen"
+        and isinstance(record.get("payload"), dict)
+        and (
+            record["payload"].get("contract_version") == "dispatch.v2"
+            or any(str(key).startswith("governing_") for key in record["payload"])
+        )
+        for record in records
+    )
+    if has_governing_v2:
+        chain = verify_chain_bytes(captured)
+        if not chain.ok:
+            raise DispatchStopLine(
+                "GOVERNING_DELIVERY_CHAIN_INVALID", chain.error or "canonical chain invalid"
+            )
+    # The validated projection may be retained by the process cache and advanced
+    # by a different HTTP worker. The per-project RLock serializes all cache use.
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        initialize_schema(conn)
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        last_seq = 0
+        for record in records:
+            apply_record(record, config, conn=conn, require_next=True, manage_transaction=False)
+            last_seq = int(record["event_seq"])
+        set_meta(conn, "events_jsonl_sha", hashlib.sha256(captured).hexdigest())
+        set_meta(conn, "projection_version", PROJECTION_VERSION)
+        result = RebuildResult(
+            event_count=len(records),
+            last_event_seq=last_seq,
+            table_hashes=table_hashes_for_connection(conn),
+            schema_sha256=schema_sha256_for_connection(conn),
+        )
+        conn.commit()
+        return conn, result
+    except BaseException:
+        conn.rollback()
+        conn.close()
+        raise
+
+
+@dataclass
+class _VerifiedMemoryProjection:
+    config_sha256: str
+    source_size: int
+    source_sha256: str
+    conn: sqlite3.Connection
+    result: RebuildResult
+
+
+_MEMORY_PROJECTION_CACHE: dict[Path, _VerifiedMemoryProjection] = {}
+_MEMORY_PROJECTION_LOCKS: dict[Path, threading.RLock] = {}
+_MEMORY_PROJECTION_GUARD = threading.Lock()
+_MEMORY_PROJECTION_CACHE_LIMIT = 8
+
+
+def validated_memory_projection_cached(config: AgentMeshConfig) -> RebuildResult:
+    """Advance a process-trusted canonical replay under the caller's project lock.
+
+    A cached prefix is reused only when its bytes and configuration are exact.
+    New canonical records pass through the same projector as a full replay.
+    The caller must still compare all table and schema hashes with live SQLite.
+    """
+    started_at = time.monotonic() if _TRACE_HUMAN_RESPONSE_REBUILD.get() else 0.0
+    key = config.events_path.resolve()
+    with _MEMORY_PROJECTION_GUARD:
+        project_lock = _MEMORY_PROJECTION_LOCKS.setdefault(key, threading.RLock())
+    with project_lock:
+        captured = config.events_path.read_bytes() if config.events_path.exists() else b""
+        config_sha = hashlib.sha256(repr(config).encode("utf-8")).hexdigest()
+        cached = _MEMORY_PROJECTION_CACHE.get(key)
+        if (
+            cached is None
+            or cached.config_sha256 != config_sha
+            or len(captured) < cached.source_size
+            or hashlib.sha256(captured[: cached.source_size]).hexdigest()
+            != cached.source_sha256
+            or (cached.source_size and captured[cached.source_size - 1] != 10)
+        ):
+            if cached is not None:
+                cached.conn.close()
+            conn, result = validated_memory_projection(config)
+            _MEMORY_PROJECTION_CACHE[key] = _VerifiedMemoryProjection(
+                config_sha256=config_sha,
+                source_size=len(captured),
+                source_sha256=hashlib.sha256(captured).hexdigest(),
+                conn=conn,
+                result=result,
+            )
+            if len(_MEMORY_PROJECTION_CACHE) > _MEMORY_PROJECTION_CACHE_LIMIT:
+                with _MEMORY_PROJECTION_GUARD:
+                    for old_key in list(_MEMORY_PROJECTION_CACHE):
+                        if len(_MEMORY_PROJECTION_CACHE) <= _MEMORY_PROJECTION_CACHE_LIMIT:
+                            break
+                        if old_key == key:
+                            continue
+                        old_lock = _MEMORY_PROJECTION_LOCKS[old_key]
+                        if old_lock.acquire(blocking=False):
+                            try:
+                                old = _MEMORY_PROJECTION_CACHE.pop(old_key, None)
+                                if old is not None:
+                                    old.conn.close()
+                            finally:
+                                old_lock.release()
+            if started_at:
+                print(
+                    "workbench-human-response-cache mode=full "
+                    f"duration_ms={(time.monotonic() - started_at) * 1000:.1f} "
+                    f"events={result.event_count}",
+                    file=sys.stderr,
+                )
+            return result
+        if len(captured) == cached.source_size:
+            if started_at:
+                print(
+                    "workbench-human-response-cache mode=hit "
+                    f"duration_ms={(time.monotonic() - started_at) * 1000:.1f} "
+                    f"events={cached.result.event_count}",
+                    file=sys.stderr,
+                )
+            return cached.result
+
+        records = _records_from_bytes(captured)
+        try:
+            reduce_backlog_tracking(records)
+        except BacklogTrackingError as exc:
+            raise ValueError(str(exc)) from exc
+        has_governing_v2 = any(
+            record.get("kind") == "dispatch_policy_frozen"
+            and isinstance(record.get("payload"), dict)
+            and (
+                record["payload"].get("contract_version") == "dispatch.v2"
+                or any(str(part).startswith("governing_") for part in record["payload"])
+            )
+            for record in records
+        )
+        if has_governing_v2:
+            chain = verify_chain_bytes(captured)
+            if not chain.ok:
+                raise DispatchStopLine(
+                    "GOVERNING_DELIVERY_CHAIN_INVALID", chain.error or "canonical chain invalid"
+                )
+        conn = cached.conn
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            new_records = [
+                record for record in records
+                if int(record["event_seq"]) > cached.result.last_event_seq
+            ]
+            for record in new_records:
+                apply_record(record, config, conn=conn, require_next=True, manage_transaction=False)
+            set_meta(conn, "events_jsonl_sha", hashlib.sha256(captured).hexdigest())
+            result = RebuildResult(
+                event_count=len(records),
+                last_event_seq=int(records[-1]["event_seq"]) if records else 0,
+                table_hashes=table_hashes_for_connection(conn),
+                schema_sha256=schema_sha256_for_connection(conn),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        cached.source_size = len(captured)
+        cached.source_sha256 = hashlib.sha256(captured).hexdigest()
+        cached.result = result
+        if started_at:
+            print(
+                "workbench-human-response-cache mode=incremental "
+                f"duration_ms={(time.monotonic() - started_at) * 1000:.1f} "
+                f"new_events={len(new_records)} events={result.event_count}",
+                file=sys.stderr,
+            )
+        return result
 
 
 def apply_event(event: Event | dict[str, Any], agent_dir: str | Path | None = None) -> None:
@@ -1013,7 +1633,19 @@ def read_event_records(events_path: str | Path) -> list[dict[str, Any]]:
     with path.open("r", encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
-                records.append(json.loads(line))
+                record = json.loads(line)
+                require_supported_mail_schema(record)
+                records.append(record)
+    return sorted(records, key=lambda item: int(item["event_seq"]))
+
+
+def _records_from_bytes(data: bytes) -> list[dict[str, Any]]:
+    records = []
+    for line in data.splitlines():
+        if line.strip():
+            record = json.loads(line)
+            require_supported_mail_schema(record)
+            records.append(record)
     return sorted(records, key=lambda item: int(item["event_seq"]))
 
 
@@ -1092,14 +1724,26 @@ def _project_record(conn, record: dict[str, Any], config: AgentMeshConfig) -> No
         code, _, detail = str(exc).partition(": ")
         raise AgentInstanceStopLine(code, detail or str(exc)) from exc
     _validate_projected_instance_attribution(conn, record, config)
+    try:
+        project_governing_delivery_evidence(conn, record, store_id=config.store_id)
+    except GoverningDeliveryReplayError as exc:
+        raise DispatchStopLine("GOVERNING_DELIVERY_INVALID", str(exc)) from exc
     if kind in INSTANCE_EVENT_KINDS:
         _project_agent_instance_event(conn, record, config)
+        if kind == "agent_instance_bound":
+            conn.execute(
+                "INSERT INTO external_native_attribution_handshakes VALUES (?,?,?,?,?)",
+                (record["event_id"], record["event_seq"], record["entity_id"], kind,
+                 json_dumps(record["payload"])),
+            )
     elif kind == "req_created":
         _project_req_created(conn, record, config)
     elif kind == "res_posted":
         _project_res_posted(conn, record)
     elif kind == "req_status_changed":
         _project_req_status_changed(conn, record)
+    elif kind == "req_hygiene_changed":
+        _project_req_hygiene_changed(conn, record)
     elif kind == "req_claimed":
         conn.execute(
             "UPDATE messages SET claimed_by=?, claimed_utc=?, updated_utc=?, event_seq=? "
@@ -1149,14 +1793,61 @@ def _project_record(conn, record: dict[str, Any], config: AgentMeshConfig) -> No
                 )
     elif kind in DECISION_EVENT_KINDS:
         _project_decision_event(conn, record, config)
+    elif kind in AGENT_RULING_EVENT_KINDS:
+        _project_agent_ruling_event(conn, record)
+    elif kind == "human_action_writer_capability_changed":
+        from agent_mesh.core.human_action_writer import project_writer_capability_event
+        project_writer_capability_event(conn, record, config)
+    elif kind in HUMAN_ACTION_EVENT_KINDS:
+        _project_human_action_event(conn, record, config)
+    elif kind in AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS:
+        _project_agent_outcome_notification_event(conn, record, config)
+    elif kind in HANDOFF_EVENT_KINDS:
+        _project_handoff_event(conn, record, config)
     elif kind in DISPATCH_EVENT_KINDS:
         _project_dispatch_event(conn, record, config)
+    elif kind in EXTERNAL_NATIVE_ATTRIBUTION_EVENT_KINDS:
+        _project_external_native_attribution(conn, record, config)
     elif kind == "backlog_item_upserted":
         _project_backlog_item_upserted(conn, record, config)
     elif kind == "backlog_link_added":
         _project_backlog_link_added(conn, record)
     elif kind == "backlog_event_recorded":
         _project_backlog_event_recorded(conn, record)
+    elif kind in BACKLOG_REFERRAL_V2_EVENT_KINDS:
+        _project_backlog_referral_v2(conn, record, config)
+    elif kind == BACKLOG_TRACKING_EVENT_KIND:
+        try:
+            tracking = normalize_backlog_tracking_payload(record.get("payload"))
+        except BacklogTrackingError as exc:
+            raise ValueError(str(exc)) from exc
+        if (
+            str(record.get("entity_id") or "") != tracking["item_id"]
+            or str(record.get("thread_id") or "") != tracking["item_id"]
+            or str(record.get("actor") or "") != tracking["recipient"]
+            or str(record.get("actor_instance_id") or "")
+        ):
+            raise ValueError("backlog tracking event envelope does not match its receipt")
+        backlog_row = conn.execute(
+            "SELECT * FROM backlog_items WHERE id=?", (tracking["item_id"],)
+        ).fetchone()
+        if backlog_row is None:
+            raise ValueError("backlog tracking replay target is unavailable")
+        authority = conn.execute(
+            "SELECT enabled, recipients_json, revision_sha256 "
+            "FROM human_action_configuration WHERE singleton_id=1"
+        ).fetchone()
+        authority_recipients = (
+            json_loads(authority["recipients_json"], []) if authority is not None else []
+        )
+        if (
+            authority is None
+            or not bool(authority["enabled"])
+            or tracking["recipient"] not in authority_recipients
+            or str(authority["revision_sha256"]) != tracking["configuration_revision_sha256"]
+            or str(authority["revision_sha256"]) != tracking["human_authority_revision"]
+        ):
+            raise ValueError("backlog tracking replay human authority binding is invalid")
     elif kind in {
         "decision_reference_observed",
         "decision_reference_resolved",
@@ -1182,6 +1873,13 @@ def _validate_projected_instance_attribution(
     payload = record.get("payload", {})
     if not isinstance(payload, dict):
         payload = {}
+    if kind in AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS:
+        if actor not in config.identity.integration_registrars or instance_id:
+            raise AgentInstanceStopLine(
+                "AGENT_NOTIFICATION_RECEIPT_AUTHORITY_INVALID",
+                "receipt events require a configured integration registrar",
+            )
+        return
     direct_human_control = is_direct_human_control_event(kind, payload)
     direct_human_authorized = has_persisted_direct_human_authority(
         kind=kind,
@@ -1228,11 +1926,16 @@ def _validate_projected_instance_attribution(
 def validate_event_projection(config: AgentMeshConfig, records: Iterable[dict[str, Any]]) -> None:
     """Run the exact full projector against an isolated database before canonical append."""
 
+    ordered_records = sorted(records, key=lambda item: int(item.get("event_seq", 0)))
+    try:
+        reduce_backlog_tracking(ordered_records)
+    except BacklogTrackingError as exc:
+        raise ValueError(str(exc)) from exc
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     try:
         initialize_schema(conn)
-        for record in sorted(records, key=lambda item: int(item.get("event_seq", 0))):
+        for record in ordered_records:
             apply_record(record, config, conn=conn, require_next=True)
     finally:
         conn.close()
@@ -1692,6 +2395,7 @@ def _project_agent_instance_event(conn, record: dict[str, Any], config: AgentMes
                 identifier,
             ),
         )
+        _mark_agent_outcome_notifications_retired(conn, identifier)
         return
     if kind == "agent_instance_retired":
         if not str(payload.get("reason", "")).strip():
@@ -1701,6 +2405,7 @@ def _project_agent_instance_event(conn, record: dict[str, Any], config: AgentMes
             "event_seq=? WHERE id=?",
             (record["occurred_utc"], record["occurred_utc"], event_seq, identifier),
         )
+        _mark_agent_outcome_notifications_retired(conn, identifier)
         return
 
     if not str(payload.get("reason", "")).strip():
@@ -1769,6 +2474,12 @@ def _project_agent_instance_event(conn, record: dict[str, Any], config: AgentMes
             f"UPDATE agent_instances SET {assignments}, updated_utc=?, event_seq=? WHERE id=?",
             (*updates.values(), record["occurred_utc"], event_seq, identifier),
         )
+        if "label" in updates:
+            conn.execute(
+                "UPDATE agent_outcome_notifications SET target_instance_handle=? "
+                "WHERE target_instance_id=?",
+                (updates["label"], identifier),
+            )
 
 
 def _validate_projected_lifecycle_actor(current, record: dict[str, Any], identifier: str) -> None:
@@ -1792,7 +2503,9 @@ def _validate_projected_dispatch_suffix(
     event_seq: int,
 ) -> None:
     run = conn.execute(
-        "SELECT status, error_class, event_seq FROM dispatch_runs WHERE run_id=?",
+        "SELECT r.status, r.error_class, r.event_seq, p.contract_version "
+        "FROM dispatch_runs r LEFT JOIN dispatch_policies p ON p.policy_id=r.policy_id "
+        "WHERE r.run_id=?",
         (run_id,),
     ).fetchone()
     run_status = str(run["status"]) if run is not None else ""
@@ -1829,6 +2542,32 @@ def _validate_projected_dispatch_suffix(
         "ORDER BY event_seq DESC LIMIT 1",
         (run_id,),
     ).fetchone()
+    # V2 ordinary refusals deliberately release before failure so the unstarted
+    # failure reducer sees no open lease. Permit that order only when the exact
+    # terminal has already passed the governing evidence reader, never for v1.
+    release_before_refusal = False
+    if (
+        run is not None
+        and lease is not None
+        and outcome == "failed"
+        and run["contract_version"] == "dispatch.v2"
+    ):
+        terminal = conn.execute(
+            "SELECT record_json FROM governing_delivery_evidence "
+            "WHERE run_id=? AND kind='dispatch_run_failed' AND event_seq=?",
+            (run_id, run["event_seq"]),
+        ).fetchone()
+        if terminal is not None:
+            evidence = (
+                json_loads(terminal["record_json"], {})
+                .get("payload", {})
+                .get("governing_outcome", {})
+            )
+            release_before_refusal = (
+                evidence.get("phase") == "before_boundary"
+                and evidence.get("closed_by") == "refusal"
+                and int(lease["event_seq"]) < int(run["event_seq"])
+            )
     if (
         run is None
         or not outcome_matches_run
@@ -1836,7 +2575,7 @@ def _validate_projected_dispatch_suffix(
         or lease is None
         or str(lease["status"]) != "released"
         or str(lease["reason"]) != expected_release_reason
-        or int(lease["event_seq"]) <= int(run["event_seq"])
+        or (not release_before_refusal and int(lease["event_seq"]) <= int(run["event_seq"]))
         or int(lease["event_seq"]) >= event_seq
     ):
         raise AgentInstanceStopLine(
@@ -1906,6 +2645,91 @@ def _validate_instance_response(conn, record: dict[str, Any], request_id: str) -
         )
 
 
+def _validate_human_action_delegation_request(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    config: AgentMeshConfig,
+    delegation: dict[str, Any],
+    *,
+    recipients: list[str],
+    recipient_instance_ids: list[str],
+) -> None:
+    if not has_persisted_direct_human_authority(
+        kind=str(record["kind"]),
+        actor=str(record.get("actor") or ""),
+        payload=record["payload"],
+    ):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_HUMAN_AUTHORITY_INVALID",
+            "delegation requires a directly authenticated human",
+        )
+    generation = delegation["store_generation"]
+    if str(generation["store_id"]) != str(config.store_id or ""):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_STORE_MISMATCH", str(generation["store_id"])
+        )
+    if int(generation["event_seq"]) != int(record["event_seq"]) - 1:
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_GENERATION_STALE", str(delegation["action_id"])
+        )
+    if str(generation["tail_event_sha256"]) != str(record.get("prev_event_hash") or ""):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_GENERATION_STALE", str(delegation["action_id"])
+        )
+    configuration = conn.execute(
+        "SELECT revision_sha256, enabled FROM human_action_configuration WHERE singleton_id=1"
+    ).fetchone()
+    if (
+        configuration is None
+        or not bool(configuration["enabled"])
+        or str(configuration["revision_sha256"]) != str(delegation["configuration_revision_sha256"])
+    ):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_CONFIG_REVISION_STALE", str(delegation["action_id"])
+        )
+    action = conn.execute(
+        "SELECT * FROM human_actions WHERE action_id=?", (delegation["action_id"],)
+    ).fetchone()
+    if action is None:
+        raise HumanActionStopLine("HUMAN_ACTION_UNKNOWN", str(delegation["action_id"]))
+    if str(action["state"]) != "pending":
+        raise HumanActionStopLine("HUMAN_ACTION_NOT_PENDING", str(delegation["action_id"]))
+    if str(action["revision_sha256"]) != str(delegation["action_revision_sha256"]):
+        raise HumanActionStopLine("HUMAN_ACTION_REVISION_STALE", str(delegation["action_id"]))
+    if str(action["configuration_revision"]) != str(delegation["configuration_revision_sha256"]):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_CONFIG_REVISION_STALE", str(delegation["action_id"])
+        )
+    if str(record.get("actor") or "") != str(action["recipient"]):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_RECIPIENT_AUTHORITY_INVALID", str(record.get("actor") or "")
+        )
+    source_ref = json_loads(action["source_ref_json"], {})
+    if source_ref != delegation["source_ref"]:
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_SOURCE_MISMATCH", str(delegation["action_id"])
+        )
+    _require_current_reference(conn, delegation["source_ref"], field="source_ref")
+    target = resolve_agent_instance(conn, str(delegation["target_instance_handle"]))
+    if target is None or str(target["status"]) != "active":
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_TARGET_UNAVAILABLE",
+            str(delegation["target_instance_handle"]),
+        )
+    if recipient_instance_ids != [str(target["id"])] or recipients != [str(target["participant"])]:
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_TARGET_MISMATCH",
+            str(delegation["target_instance_handle"]),
+        )
+    if conn.execute(
+        "SELECT 1 FROM human_action_delegations WHERE operation_key=?",
+        (delegation["operation_key"],),
+    ).fetchone():
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_DELEGATION_OPERATION_CONFLICT", str(delegation["operation_key"])
+        )
+
+
 def _project_req_created(conn, record: dict[str, Any], config: AgentMeshConfig) -> None:
     payload = record["payload"]
     body = str(payload.get("body", ""))
@@ -1916,10 +2740,57 @@ def _project_req_created(conn, record: dict[str, Any], config: AgentMeshConfig) 
     if not isinstance(recipient_instance_ids, list):
         raise AgentInstanceStopLine("AGENT_INSTANCE_ADDRESS_INVALID", "to_instances must be a list")
     _validate_instance_recipients(conn, recipients, recipient_instance_ids)
-    meta = {"body": body}
+    meta: dict[str, Any] = {"body": body}
     if "original_to" in payload:
         meta["original_to"] = payload["original_to"]
     meta["response_mode"] = str(payload.get("response_mode") or "single")
+    if payload.get("ruling_scope") is not None:
+        try:
+            ruling_scope = normalize_request_ruling_scope(payload["ruling_scope"])
+        except AgentRulingSchemaError as exc:
+            raise AgentRulingStopLine(exc.code, exc.detail) from exc
+        target_instance = resolve_agent_instance(
+            conn,
+            str(ruling_scope["instance_handle"]),
+        )
+        if target_instance is None or str(target_instance["id"]) not in {
+            str(value) for value in recipient_instance_ids
+        }:
+            raise AgentRulingStopLine(
+                "AGENT_RULING_SCOPE_INSTANCE_NOT_ADDRESSED",
+                str(ruling_scope["instance_handle"]),
+            )
+        if str(target_instance["status"]) != "active":
+            raise AgentRulingStopLine(
+                "AGENT_RULING_SCOPE_INSTANCE_INACTIVE",
+                str(ruling_scope["instance_handle"]),
+            )
+        body_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        authority_revision = request_ruling_scope_revision(
+            request_id=str(record["entity_id"]),
+            request_event_id=str(record["event_id"]),
+            request_body_sha256=body_sha256,
+            target_instance_id=str(target_instance["id"]),
+            scope=ruling_scope,
+        )
+        meta["ruling_scope"] = ruling_scope
+        meta["ruling_scope_revision_sha256"] = authority_revision
+        meta["ruling_scope_target_instance_id"] = str(target_instance["id"])
+    delegation = None
+    if payload.get("human_action_delegation") is not None:
+        try:
+            delegation = normalize_human_action_delegation(payload["human_action_delegation"])
+        except HumanActionSchemaError as exc:
+            raise HumanActionStopLine(exc.code, exc.detail) from exc
+        _validate_human_action_delegation_request(
+            conn,
+            record,
+            config,
+            delegation,
+            recipients=[str(value) for value in recipients],
+            recipient_instance_ids=[str(value) for value in recipient_instance_ids],
+        )
+        meta["human_action_delegation"] = delegation
     _add_provenance_to_meta(meta, payload)
     workflow_origin = project_workflow_origin(payload)
     _insert_message(
@@ -1942,8 +2813,1922 @@ def _project_req_created(conn, record: dict[str, Any], config: AgentMeshConfig) 
         status="open",
         meta=meta,
     )
+    conn.execute(
+        "INSERT INTO request_lifecycle("
+        "request_id, lifecycle_state, opened_event_seq, opened_utc, "
+        "activity_event_seq, activity_utc"
+        ") VALUES (?, 'waiting_for_response', ?, ?, ?, ?)",
+        (
+            record["entity_id"],
+            record["event_seq"],
+            record["occurred_utc"],
+            record["event_seq"],
+            record["occurred_utc"],
+        ),
+    )
+    if delegation is not None:
+        generation = delegation["store_generation"]
+        target_instance = resolve_agent_instance(conn, str(delegation["target_instance_handle"]))
+        assert target_instance is not None
+        conn.execute(
+            """
+            INSERT INTO human_action_delegations(
+              request_id, action_id, action_revision_sha256, source_ref_json,
+              store_id, store_event_seq, store_tail_event_sha256,
+              target_instance_id, target_instance_handle, mandate, instructions,
+              configuration_revision, delegation_revision_sha256, operation_key,
+              actor, occurred_utc, event_seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(record["entity_id"]),
+                str(delegation["action_id"]),
+                str(delegation["action_revision_sha256"]),
+                json_dumps(delegation["source_ref"]),
+                str(generation["store_id"]),
+                int(generation["event_seq"]),
+                str(generation["tail_event_sha256"]),
+                str(target_instance["id"]),
+                str(delegation["target_instance_handle"]),
+                str(delegation["mandate"]),
+                str(delegation["instructions"]),
+                str(delegation["configuration_revision_sha256"]),
+                str(delegation["revision_sha256"]),
+                str(delegation["operation_key"]),
+                str(record.get("actor") or ""),
+                str(record["occurred_utc"]),
+                int(record["event_seq"]),
+            ),
+        )
     _insert_refs(conn, record["entity_id"], payload.get("refs", []))
     _project_message_provenance(conn, record, synthetic_edges=[])
+
+
+def _project_agent_ruling_event(conn, record: dict[str, Any]) -> None:
+    kind = str(record["kind"])
+    ruling_id = str(record["entity_id"])
+    raw_payload = record.get("payload", {})
+    try:
+        payload = validate_agent_ruling_event(
+            kind,
+            raw_payload,
+            ruling_id=ruling_id,
+        )
+    except AgentRulingSchemaError as exc:
+        raise AgentRulingStopLine(exc.code, exc.detail) from exc
+    assert payload is not None
+    if payload != raw_payload:
+        raise AgentRulingStopLine(
+            "AGENT_RULING_PAYLOAD_NONCANONICAL",
+            ruling_id,
+        )
+    existing_operation = conn.execute(
+        "SELECT ruling_id, event_kind, payload_json FROM agent_ruling_events WHERE operation_key=?",
+        (str(payload["operation_key"]),),
+    ).fetchone()
+    if existing_operation is not None:
+        raise AgentRulingStopLine(
+            "AGENT_RULING_OPERATION_DUPLICATE",
+            str(payload["operation_key"]),
+        )
+    current = conn.execute(
+        "SELECT * FROM agent_rulings WHERE ruling_id=?",
+        (ruling_id,),
+    ).fetchone()
+    if kind == "agent_ruling_recorded":
+        if current is not None:
+            raise AgentRulingStopLine("AGENT_RULING_ID_COLLISION", ruling_id)
+        _validate_open_request_ruling_authority(conn, record, payload)
+        _insert_agent_ruling_revision(conn, record, payload, revision_number=1)
+        conn.execute(
+            """
+            INSERT INTO agent_rulings(
+              ruling_id, contract_version, author, author_instance_id, request_id,
+              question, ruling, targets_json, reversibility, disposition,
+              assumptions_json, assumptions_none, authority_basis_json, work_ref_json,
+              revisit_condition, alternatives_json, rationale, expected_consequence,
+              verification, evidence_refs_json, revision_sha256, revision_number,
+              lifecycle_state, requires_attention, acknowledged_utc, challenged_utc,
+              created_utc, updated_utc, event_seq, meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      1, 'active', 0, NULL, NULL, ?, ?, ?, '{}')
+            """,
+            _agent_ruling_row_values(record, payload),
+        )
+    elif kind == "agent_ruling_revised":
+        if current is None:
+            raise AgentRulingStopLine("AGENT_RULING_UNKNOWN", ruling_id)
+        _require_current_ruling_revision(current, payload)
+        _require_original_ruling_author(current, record)
+        if str(current["lifecycle_state"]) == "withdrawn":
+            raise AgentRulingStopLine("AGENT_RULING_WITHDRAWN", ruling_id)
+        _validate_open_request_ruling_authority(conn, record, payload)
+        revision_number = int(current["revision_number"]) + 1
+        _insert_agent_ruling_revision(
+            conn,
+            record,
+            payload,
+            revision_number=revision_number,
+        )
+        conn.execute(
+            """
+            UPDATE agent_rulings SET
+              request_id=?, question=?, ruling=?, targets_json=?, reversibility=?,
+              disposition=?, assumptions_json=?, assumptions_none=?,
+              authority_basis_json=?, work_ref_json=?, revisit_condition=?,
+              alternatives_json=?, rationale=?, expected_consequence=?, verification=?,
+              evidence_refs_json=?, revision_sha256=?, revision_number=?,
+              updated_utc=?, event_seq=?
+            WHERE ruling_id=?
+            """,
+            (
+                str(payload["authority_basis"][0]["request_id"]),
+                str(payload["question"]),
+                str(payload["ruling"]),
+                json_dumps(payload["targets"]),
+                str(payload["reversibility"]),
+                str(payload["disposition"]),
+                json_dumps(payload["assumptions"]),
+                int(bool(payload["assumptions_none"])),
+                json_dumps(payload["authority_basis"]),
+                json_dumps(payload["work_ref"]),
+                str(payload.get("revisit_condition") or ""),
+                json_dumps(payload.get("alternatives_considered", [])),
+                str(payload.get("rationale") or ""),
+                str(payload.get("expected_consequence") or ""),
+                str(payload.get("verification") or ""),
+                json_dumps(payload.get("evidence_refs", [])),
+                str(payload["revision_sha256"]),
+                revision_number,
+                str(record["occurred_utc"]),
+                int(record["event_seq"]),
+                ruling_id,
+            ),
+        )
+    else:
+        if current is None:
+            raise AgentRulingStopLine("AGENT_RULING_UNKNOWN", ruling_id)
+        _require_current_ruling_revision(current, payload)
+        if kind == "agent_ruling_withdrawn":
+            _require_original_ruling_author(current, record)
+            if str(current["lifecycle_state"]) == "withdrawn":
+                raise AgentRulingStopLine("AGENT_RULING_WITHDRAWN", ruling_id)
+            conn.execute(
+                "UPDATE agent_rulings SET lifecycle_state='withdrawn', "
+                "requires_attention=0, updated_utc=?, event_seq=? WHERE ruling_id=?",
+                (record["occurred_utc"], record["event_seq"], ruling_id),
+            )
+        elif kind == "agent_ruling_acknowledged":
+            if str(current["lifecycle_state"]) == "withdrawn":
+                raise AgentRulingStopLine("AGENT_RULING_WITHDRAWN", ruling_id)
+            conn.execute(
+                "UPDATE agent_rulings SET acknowledged_utc=?, updated_utc=?, "
+                "event_seq=? WHERE ruling_id=?",
+                (
+                    record["occurred_utc"],
+                    record["occurred_utc"],
+                    record["event_seq"],
+                    ruling_id,
+                ),
+            )
+        elif kind == "agent_ruling_challenged":
+            if str(current["lifecycle_state"]) == "withdrawn":
+                raise AgentRulingStopLine("AGENT_RULING_WITHDRAWN", ruling_id)
+            conn.execute(
+                "UPDATE agent_rulings SET challenged_utc=?, requires_attention=1, "
+                "updated_utc=?, event_seq=? WHERE ruling_id=?",
+                (
+                    record["occurred_utc"],
+                    record["occurred_utc"],
+                    record["event_seq"],
+                    ruling_id,
+                ),
+            )
+    conn.execute(
+        """
+        INSERT INTO agent_ruling_events(
+          event_id, ruling_id, event_kind, target_revision, operation_key,
+          actor, actor_instance_id, reason, occurred_utc, payload_json, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(record["event_id"]),
+            ruling_id,
+            kind,
+            str(payload.get("revision_sha256") or payload.get("expected_revision_sha256") or ""),
+            str(payload["operation_key"]),
+            str(record.get("actor") or ""),
+            str(record.get("actor_instance_id") or ""),
+            str(payload.get("reason") or payload.get("revision_reason") or ""),
+            str(record["occurred_utc"]),
+            json_dumps(payload),
+            int(record["event_seq"]),
+        ),
+    )
+
+
+def _project_human_action_event(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    config: AgentMeshConfig,
+) -> None:
+    """Project one configuration, action, lifecycle, or Attention event."""
+
+    kind = str(record["kind"])
+    action_id = str(record["entity_id"])
+    raw_payload = record.get("payload", {})
+    try:
+        payload = validate_human_action_event(kind, raw_payload, action_id=action_id)
+    except HumanActionSchemaError as exc:
+        raise HumanActionStopLine(exc.code, exc.detail) from exc
+    assert payload is not None
+    if payload != raw_payload:
+        raise HumanActionStopLine("HUMAN_ACTION_PAYLOAD_NONCANONICAL", action_id)
+    if conn.execute(
+        "SELECT 1 FROM human_action_events WHERE operation_key=?",
+        (str(payload["operation_key"]),),
+    ).fetchone():
+        raise HumanActionStopLine("HUMAN_ACTION_OPERATION_DUPLICATE", str(payload["operation_key"]))
+
+    if kind == "human_action_configuration_revised":
+        _project_human_action_configuration(conn, record, payload, config)
+    elif kind == "human_action_created":
+        _project_human_action_created(conn, record, payload)
+    else:
+        current = conn.execute(
+            "SELECT * FROM human_actions WHERE action_id=?", (action_id,)
+        ).fetchone()
+        if current is None:
+            raise HumanActionStopLine("HUMAN_ACTION_UNKNOWN", action_id)
+        _require_current_human_action_revision(current, payload)
+        if kind == "human_action_revised":
+            _project_human_action_revised(conn, record, payload, current)
+        elif kind in {"human_action_maintain_revised", "human_action_maintain_withdrawn"}:
+            _project_human_action_maintenance(conn, record, payload, current, config)
+        elif kind == "human_action_curated":
+            _project_human_action_curated(conn, record, payload, current)
+        elif kind == "human_action_human_pin_released":
+            _project_human_action_pin_released(conn, record, payload, current)
+        elif kind == "human_action_responded":
+            _project_human_action_response(conn, record, payload, current)
+        elif kind == "human_action_resolved":
+            _project_human_action_resolution(conn, record, payload, current)
+        elif kind == "human_action_withdrawn":
+            _project_human_action_withdrawal(conn, record, payload, current)
+        elif kind == "human_action_reopened":
+            _project_human_action_reopen(conn, record, payload, current)
+
+    conn.execute(
+        """
+        INSERT INTO human_action_events(
+          event_id, action_id, event_kind, target_revision, operation_key,
+          actor, actor_instance_id, reason, occurred_utc, payload_json, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(record["event_id"]),
+            action_id,
+            kind,
+            str(
+                payload.get("revision_sha256")
+                or payload.get("curation_revision_sha256")
+                or payload.get("expected_revision_sha256")
+                or ""
+            ),
+            str(payload["operation_key"]),
+            str(record.get("actor") or ""),
+            str(record.get("actor_instance_id") or ""),
+            str(payload.get("reason") or payload.get("revision_reason") or ""),
+            str(record["occurred_utc"]),
+            json_dumps(payload),
+            int(record["event_seq"]),
+        ),
+    )
+    _project_human_action_terminal_notification(conn, record, config)
+
+
+def _project_human_action_terminal_notification(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    config: AgentMeshConfig,
+) -> None:
+    """Project an outcome intent when this event makes an action terminal."""
+
+    kind = str(record["kind"])
+    if kind not in {
+        "human_action_created",
+        "human_action_responded",
+        "human_action_resolved",
+    }:
+        return
+    action_id = str(record["entity_id"])
+    action = conn.execute(
+        "SELECT state, resolution_ref_json FROM human_actions WHERE action_id=?",
+        (action_id,),
+    ).fetchone()
+    if action is None or str(action["state"]) != "resolved":
+        return
+    if kind == "human_action_responded":
+        outcome = "answered"
+        terminal_event_id = str(record["event_id"])
+        terminal_event_seq = int(record["event_seq"])
+        occurred_utc = str(record["occurred_utc"])
+    elif kind == "human_action_resolved":
+        outcome = "resolved"
+        terminal_event_id = str(record["event_id"])
+        terminal_event_seq = int(record["event_seq"])
+        occurred_utc = str(record["occurred_utc"])
+    else:
+        resolution = json_loads(action["resolution_ref_json"], {})
+        if not isinstance(resolution, dict) or resolution.get("kind") != (
+            "decision_acceptance_event"
+        ):
+            return
+        outcome = "resolved"
+        terminal_event_id = str(resolution.get("event_id") or "")
+        terminal_event_seq = int(resolution.get("event_seq") or 0)
+        occurred_utc = str(resolution.get("occurred_utc") or "")
+    _insert_agent_outcome_notification(
+        conn,
+        config,
+        action_id=action_id,
+        terminal_event_id=terminal_event_id,
+        terminal_event_seq=terminal_event_seq,
+        projected_event_seq=int(record["event_seq"]),
+        outcome=outcome,
+        occurred_utc=occurred_utc,
+    )
+
+
+def _insert_agent_outcome_notification(
+    conn: sqlite3.Connection,
+    config: AgentMeshConfig,
+    *,
+    action_id: str,
+    terminal_event_id: str,
+    terminal_event_seq: int,
+    projected_event_seq: int,
+    outcome: str,
+    occurred_utc: str,
+) -> None:
+    original = conn.execute(
+        "SELECT author_instance_id FROM human_action_revisions "
+        "WHERE action_id=? AND revision_number=1",
+        (action_id,),
+    ).fetchone()
+    if original is None:
+        raise HumanActionStopLine("AGENT_NOTIFICATION_SOURCE_INVALID", action_id)
+    creator_instance_id = str(original["author_instance_id"] or "").strip()
+    target = (
+        conn.execute(
+            "SELECT id, participant, label, status FROM agent_instances WHERE id=?",
+            (creator_instance_id,),
+        ).fetchone()
+        if creator_instance_id
+        else None
+    )
+    try:
+        notification = derive_agent_outcome_notification(
+            store_id=str(config.store_id),
+            action_id=action_id,
+            terminal_event_id=terminal_event_id,
+            terminal_event_seq=terminal_event_seq,
+            projected_event_seq=projected_event_seq,
+            outcome=outcome,
+            occurred_utc=occurred_utc,
+            creator_instance_id=creator_instance_id,
+            target_instance=dict(target) if target is not None else None,
+        )
+    except AgentNotificationError as exc:
+        raise HumanActionStopLine(exc.code, exc.detail) from exc
+    if notification is None:
+        return
+    try:
+        conn.execute(
+            """
+            INSERT INTO agent_outcome_notifications(
+              notification_id, schema, source_action_id, terminal_event_id,
+              terminal_event_seq, projected_event_seq, outcome, occurred_utc,
+              target_instance_id, target_instance_handle, target_participant,
+              state, reason_code, delivery_receipt_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                notification["notification_id"],
+                notification["schema"],
+                notification["source_action_id"],
+                notification["terminal_event_id"],
+                notification["terminal_event_seq"],
+                notification["projected_event_seq"],
+                notification["outcome"],
+                notification["occurred_utc"],
+                notification["target_instance_id"],
+                notification["target_instance_handle"],
+                notification["target_participant"],
+                notification["state"],
+                notification["reason_code"],
+                notification["delivery_receipt_id"],
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HumanActionStopLine(
+            "AGENT_NOTIFICATION_ID_COLLISION",
+            str(notification["notification_id"]),
+        ) from exc
+
+
+def _mark_agent_outcome_notifications_retired(conn: sqlite3.Connection, instance_id: str) -> None:
+    """Apply explicit lifecycle evidence without overwriting any adapter receipt."""
+
+    conn.execute(
+        "UPDATE agent_outcome_notifications SET state='unsupported', "
+        "reason_code='instance_retired' WHERE target_instance_id=? "
+        "AND delivery_receipt_id IS NULL AND state='unavailable' "
+        "AND reason_code='not_sent'",
+        (instance_id,),
+    )
+
+
+def _project_agent_outcome_notification_event(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    config: AgentMeshConfig,
+) -> None:
+    payload = validate_agent_outcome_notification_receipt_event(
+        str(record["kind"]),
+        record.get("payload", {}),
+        receipt_id=str(record["entity_id"]),
+    )
+    if payload is None:
+        raise AgentNotificationError("AGENT_NOTIFICATION_RECEIPT_INVALID", str(record["kind"]))
+    if str(record.get("actor") or "") not in config.identity.integration_registrars or str(
+        record.get("actor_instance_id") or ""
+    ):
+        raise AgentNotificationError(
+            "AGENT_NOTIFICATION_RECEIPT_AUTHORITY_INVALID",
+            "receipt events require a configured integration registrar",
+        )
+    notification_id = str(payload["notification_id"])
+    if str(record.get("thread_id") or "") != notification_id:
+        raise AgentNotificationError(
+            "AGENT_NOTIFICATION_RECEIPT_BINDING_INVALID",
+            "thread_id must identify the notification",
+        )
+    notification = conn.execute(
+        "SELECT * FROM agent_outcome_notifications WHERE notification_id=?",
+        (notification_id,),
+    ).fetchone()
+    if notification is None:
+        raise AgentNotificationError("AGENT_NOTIFICATION_RECEIPT_SOURCE_UNKNOWN", notification_id)
+    exact_bindings = {
+        "source_terminal_event_id": str(notification["terminal_event_id"]),
+        "target_instance_id": str(notification["target_instance_id"]),
+    }
+    mismatches = sorted(
+        field for field, expected in exact_bindings.items() if str(payload[field]) != expected
+    )
+    if mismatches:
+        raise AgentNotificationError(
+            "AGENT_NOTIFICATION_RECEIPT_BINDING_INVALID",
+            "mismatched fields: " + ", ".join(mismatches),
+        )
+
+    prior = conn.execute(
+        "SELECT * FROM agent_outcome_notification_receipts "
+        "WHERE notification_id=? ORDER BY event_seq, receipt_id",
+        (notification_id,),
+    ).fetchall()
+    attempt_fields = (
+        "target_instance_id",
+        "target_instance_handle",
+        "runtime_profile",
+        "adapter_revision",
+        "adapter_configuration_revision",
+        "attempt_id",
+        "idempotency_key",
+        "digest_sha256",
+        "digest_bytes",
+    )
+    if prior:
+        first = prior[0]
+        if (
+            len(prior) != 1
+            or str(first["outcome"]) != "accepted"
+            or str(payload["outcome"]) == "accepted"
+            or str(notification["state"]) != "queued"
+            or str(notification["reason_code"]) != "adapter_accepted"
+            or str(notification["delivery_receipt_id"] or "") != str(first["receipt_id"])
+        ):
+            raise AgentNotificationError(
+                "AGENT_NOTIFICATION_RECEIPT_TRANSITION_INVALID",
+                notification_id,
+            )
+        mismatches = sorted(
+            field for field in attempt_fields if str(payload[field]) != str(first[field])
+        )
+        if mismatches:
+            raise AgentNotificationError(
+                "AGENT_NOTIFICATION_RECEIPT_BINDING_INVALID",
+                "attempt changed fields: " + ", ".join(mismatches),
+            )
+    else:
+        if (
+            str(notification["state"]) != "unavailable"
+            or str(notification["reason_code"]) != "not_sent"
+            or notification["delivery_receipt_id"] is not None
+            or str(payload["target_instance_handle"]) != str(notification["target_instance_handle"])
+        ):
+            raise AgentNotificationError(
+                "AGENT_NOTIFICATION_RECEIPT_TRANSITION_INVALID",
+                notification_id,
+            )
+        target = conn.execute(
+            "SELECT status FROM agent_instances WHERE id=?",
+            (str(notification["target_instance_id"]),),
+        ).fetchone()
+        if target is None or str(target["status"]) != "active":
+            raise AgentNotificationError(
+                "AGENT_NOTIFICATION_RECEIPT_TARGET_INACTIVE", notification_id
+            )
+        digest = build_agent_outcome_notification_delivery_digest(
+            notification,
+            project_key=str(config.project_key),
+        )
+        if str(payload["digest_sha256"]) != hashlib.sha256(digest).hexdigest() or int(
+            payload["digest_bytes"]
+        ) != len(digest):
+            raise AgentNotificationError(
+                "AGENT_NOTIFICATION_RECEIPT_DIGEST_INVALID", notification_id
+            )
+
+    outcome = str(payload["outcome"])
+    state, reason_code = AGENT_OUTCOME_NOTIFICATION_RECEIPT_STATE[outcome]
+    conn.execute(
+        """
+        INSERT INTO agent_outcome_notification_receipts(
+          receipt_id, schema, notification_id, source_terminal_event_id,
+          target_instance_id, target_instance_handle, runtime_profile,
+          adapter_revision, adapter_configuration_revision, attempt_id,
+          idempotency_key, digest_sha256, digest_bytes, outcome, state,
+          reason_code, actor, event_id, occurred_utc, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            payload["receipt_id"],
+            payload["schema"],
+            notification_id,
+            payload["source_terminal_event_id"],
+            payload["target_instance_id"],
+            payload["target_instance_handle"],
+            payload["runtime_profile"],
+            payload["adapter_revision"],
+            payload["adapter_configuration_revision"],
+            payload["attempt_id"],
+            payload["idempotency_key"],
+            payload["digest_sha256"],
+            payload["digest_bytes"],
+            outcome,
+            state,
+            reason_code,
+            str(record["actor"]),
+            str(record["event_id"]),
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+        ),
+    )
+    conn.execute(
+        "UPDATE agent_outcome_notifications SET state=?, reason_code=?, "
+        "delivery_receipt_id=?, projected_event_seq=? WHERE notification_id=?",
+        (
+            state,
+            reason_code,
+            str(payload["receipt_id"]),
+            int(record["event_seq"]),
+            notification_id,
+        ),
+    )
+
+
+def _project_human_action_configuration(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    config: AgentMeshConfig,
+) -> None:
+    if not has_persisted_direct_human_authority(
+        kind=str(record["kind"]),
+        actor=str(record.get("actor") or ""),
+        payload=payload,
+    ):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_HUMAN_AUTHORITY_INVALID", "configuration requires a human"
+        )
+    current = conn.execute(
+        "SELECT revision_sha256 FROM human_action_configuration WHERE singleton_id=1"
+    ).fetchone()
+    expected = str(payload["expected_revision_sha256"])
+    actual = str(current["revision_sha256"]) if current is not None else EMPTY_REVISION_SHA256
+    if expected != actual:
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_CONFIG_REVISION_STALE", f"expected={expected} current={actual}"
+        )
+    unknown_recipients = sorted(set(payload["recipients"]) - set(config.participants))
+    if unknown_recipients:
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_RECIPIENT_AUTHORITY_INVALID",
+            "recipient must be an explicitly configured project participant: "
+            + ", ".join(unknown_recipients),
+        )
+    for curator in payload["curators"]:
+        instance = resolve_agent_instance(conn, str(curator["instance_handle"]))
+        if instance is None or str(instance["status"]) != "active":
+            raise HumanActionStopLine(
+                "HUMAN_ACTION_CURATOR_INSTANCE_INVALID",
+                str(curator["instance_handle"]),
+            )
+        if payload["wake"]["policy"] in {"wake_a0_a1", "wake_all"}:
+            capabilities = set(json_loads(instance["capabilities_json"], []))
+            if "addressed_instance_wake" not in capabilities:
+                raise HumanActionStopLine(
+                    "HUMAN_ACTION_CURATOR_WAKE_UNSUPPORTED",
+                    str(curator["instance_handle"]),
+                )
+    conn.execute(
+        """
+        INSERT INTO human_action_configuration_revisions(
+          revision_sha256, expected_revision_sha256, operation_key, payload_json,
+          actor, event_id, occurred_utc, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(payload["revision_sha256"]),
+            expected,
+            str(payload["operation_key"]),
+            json_dumps(payload),
+            str(record.get("actor") or ""),
+            str(record["event_id"]),
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO human_action_configuration(
+          singleton_id, revision_sha256, enabled, recipients_json, curators_json,
+          wake_json, actor, occurred_utc, event_seq
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(singleton_id) DO UPDATE SET
+          revision_sha256=excluded.revision_sha256,
+          enabled=excluded.enabled,
+          recipients_json=excluded.recipients_json,
+          curators_json=excluded.curators_json,
+          wake_json=excluded.wake_json,
+          actor=excluded.actor,
+          occurred_utc=excluded.occurred_utc,
+          event_seq=excluded.event_seq
+        """,
+        (
+            str(payload["revision_sha256"]),
+            int(bool(payload["enabled"])),
+            json_dumps(payload["recipients"]),
+            json_dumps(payload["curators"]),
+            json_dumps(payload["wake"]),
+            str(record.get("actor") or ""),
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+        ),
+    )
+
+
+def _project_human_action_created(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+) -> None:
+    action_id = str(record["entity_id"])
+    if conn.execute("SELECT 1 FROM human_actions WHERE action_id=?", (action_id,)).fetchone():
+        raise HumanActionStopLine("HUMAN_ACTION_ID_COLLISION", action_id)
+    _require_current_human_action_configuration(conn, payload, recipient=str(payload["recipient"]))
+    _require_current_reference(conn, payload["source_ref"], field="source_ref")
+    for blocker in payload["blockers"]:
+        _require_current_reference(conn, blocker["blocked_ref"], field="blocker")
+    _validate_action_author(record, payload)
+    _insert_human_action_revision(conn, record, payload, revision_number=1)
+    attention = payload.get("initial_attention")
+    human_authored = has_persisted_direct_human_authority(
+        kind=str(record["kind"]),
+        actor=str(record.get("actor") or ""),
+        payload=payload,
+    )
+    curation_revision = EMPTY_REVISION_SHA256
+    attention_code = None
+    attention_reason = None
+    attention_origin = None
+    attention_actor = None
+    attention_actor_instance_id = None
+    human_pinned = 0
+    if isinstance(attention, dict):
+        attention_code = str(attention["code"])
+        attention_reason = str(attention["reason"])
+        attention_origin = "human_set" if human_authored else "suggested"
+        attention_actor = str(record.get("actor") or "")
+        attention_actor_instance_id = str(record.get("actor_instance_id") or "")
+        human_pinned = int(human_authored)
+        curation_material = {
+            "expected_revision_sha256": str(payload["revision_sha256"]),
+            "attention_code": attention_code,
+            "relative_order": 0,
+            "reason": attention_reason,
+            "configuration_revision_sha256": str(payload["configuration_revision_sha256"]),
+        }
+        curation_revision = human_action_curation_revision_sha256(action_id, curation_material)
+        _insert_human_action_curation(
+            conn,
+            record,
+            action_revision=str(payload["revision_sha256"]),
+            config_revision=str(payload["configuration_revision_sha256"]),
+            attention_code=attention_code,
+            reason=attention_reason,
+            relative_order=0,
+            origin=attention_origin,
+            curation_revision=curation_revision,
+            curation_number=1,
+        )
+    resolution = _qualifying_approval_resolution(conn, payload)
+    state = "resolved" if resolution is not None else "pending"
+    resolution_json = json_dumps(resolution) if resolution is not None else None
+    resolved_by = str(resolution.get("actor") or "") if resolution is not None else None
+    resolved_utc = str(resolution.get("occurred_utc") or "") if resolution is not None else None
+    conn.execute(
+        """
+        INSERT INTO human_actions(
+          action_id, contract_version, author, author_instance_id, recipient, kind,
+          reason, ask, recommendation, choice_options_json, recommended_choice_id,
+          consequence, source_ref_json,
+          assumption_refs_json, local_assumptions_json, evidence_refs_json,
+          blockers_json, urgency_json, configuration_revision, revision_sha256,
+          revision_number, state, resolution_ref_json, resolved_by, resolved_utc,
+          response_origin, response_text, response_ref_json, selected_choice_id,
+          selected_choice_json, attention_code, attention_reason, attention_origin,
+          attention_actor,
+          attention_actor_instance_id, relative_order, curation_revision_sha256,
+          human_pinned, created_utc, updated_utc, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,
+                  ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, 0,
+                  ?, ?, ?, ?, ?)
+        """,
+        (
+            action_id,
+            HUMAN_ACTION_SCHEMA,
+            str(record.get("actor") or ""),
+            str(record.get("actor_instance_id") or ""),
+            str(payload["recipient"]),
+            str(payload["kind"]),
+            str(payload["reason"]),
+            str(payload["ask"]),
+            str(payload.get("recommendation") or ""),
+            json_dumps(payload.get("choice_options", [])),
+            str(payload.get("recommended_choice_id") or "") or None,
+            str(payload["consequence"]),
+            json_dumps(payload["source_ref"]),
+            json_dumps(payload["assumption_refs"]),
+            json_dumps(payload["local_assumptions"]),
+            json_dumps(payload["evidence_refs"]),
+            json_dumps(payload["blockers"]),
+            json_dumps(payload["urgency"]),
+            str(payload["configuration_revision_sha256"]),
+            str(payload["revision_sha256"]),
+            state,
+            resolution_json,
+            resolved_by,
+            resolved_utc,
+            attention_code,
+            attention_reason,
+            attention_origin,
+            attention_actor,
+            attention_actor_instance_id,
+            curation_revision,
+            human_pinned,
+            str(record["occurred_utc"]),
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+        ),
+    )
+    if payload["schema"] in {HUMAN_ACTION_SCHEMA_V2, HUMAN_ACTION_SCHEMA_V3}:
+        conn.execute(
+            "UPDATE human_actions SET contract_version=?, questions_json=?, ask_evidence_json=? WHERE action_id=?",
+            (str(payload["schema"]), json_dumps(payload.get("questions", [])),
+             json_dumps({key: payload[key] for key in ("media_refs", "text_diff_ref", "text_diff_assets") if key in payload}), action_id),
+        )
+
+
+def _project_human_action_revised(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    current: sqlite3.Row,
+) -> None:
+    if str(current["state"]) != "pending":
+        raise HumanActionStopLine("HUMAN_ACTION_NOT_PENDING", str(current["action_id"]))
+    _require_original_human_action_author(current, record)
+    _require_current_human_action_configuration(conn, payload, recipient=str(payload["recipient"]))
+    _require_current_reference(conn, payload["source_ref"], field="source_ref")
+    for blocker in payload["blockers"]:
+        _require_current_reference(conn, blocker["blocked_ref"], field="blocker")
+    revision_number = int(current["revision_number"]) + 1
+    _insert_human_action_revision(conn, record, payload, revision_number=revision_number)
+    conn.execute(
+        """
+        UPDATE human_actions SET recipient=?, kind=?, reason=?, ask=?, recommendation=?,
+          choice_options_json=?, recommended_choice_id=?, consequence=?,
+          source_ref_json=?, assumption_refs_json=?,
+          local_assumptions_json=?, evidence_refs_json=?, blockers_json=?, urgency_json=?,
+          configuration_revision=?, revision_sha256=?, revision_number=?, updated_utc=?,
+          event_seq=? WHERE action_id=?
+        """,
+        (
+            str(payload["recipient"]),
+            str(payload["kind"]),
+            str(payload["reason"]),
+            str(payload["ask"]),
+            str(payload.get("recommendation") or ""),
+            json_dumps(payload.get("choice_options", [])),
+            str(payload.get("recommended_choice_id") or "") or None,
+            str(payload["consequence"]),
+            json_dumps(payload["source_ref"]),
+            json_dumps(payload["assumption_refs"]),
+            json_dumps(payload["local_assumptions"]),
+            json_dumps(payload["evidence_refs"]),
+            json_dumps(payload["blockers"]),
+            json_dumps(payload["urgency"]),
+            str(payload["configuration_revision_sha256"]),
+            str(payload["revision_sha256"]),
+            revision_number,
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+            str(record["entity_id"]),
+        ),
+    )
+    conn.execute(
+        "UPDATE human_actions SET contract_version=?, questions_json=?, ask_evidence_json=? WHERE action_id=?",
+        (str(payload["schema"]), json_dumps(payload.get("questions", [])),
+         json_dumps({key: payload[key] for key in ("media_refs", "text_diff_ref", "text_diff_assets") if key in payload}), str(record["entity_id"])),
+    )
+
+
+def _project_human_action_maintenance(
+    conn: sqlite3.Connection, record: dict[str, Any], payload: dict[str, Any],
+    current: sqlite3.Row, config: AgentMeshConfig,
+) -> None:
+    """Replay maintenance against preceding canonical role and action state."""
+    action_id = str(current["action_id"])
+    if str(payload["expected_store_id"]) != str(config.store_id):
+        raise HumanActionStopLine("HUMAN_ACTION_STORE_MISMATCH", action_id)
+    if str(current["state"]) != "pending":
+        raise HumanActionStopLine("HUMAN_ACTION_NOT_PENDING", action_id)
+    if bool(current["human_pinned"]):
+        raise HumanActionStopLine("HUMAN_ACTION_ATTENTION_HUMAN_PINNED", action_id)
+    if str(current["curation_revision_sha256"]) != str(payload["expected_curation_revision_sha256"]):
+        raise HumanActionStopLine("HUMAN_ACTION_CURATION_REVISION_STALE", action_id)
+    creator_id = str(current["author_instance_id"] or "")
+    if not creator_id.startswith("AI-") or str(current["author"] or "") == str(current["recipient"]):
+        raise HumanActionStopLine("HUMAN_ACTION_MAINTENANCE_TARGET_INVALID", action_id)
+    original = conn.execute(
+        "SELECT event_kind,actor_instance_id,payload_json FROM human_action_events "
+        "WHERE action_id=? ORDER BY event_seq LIMIT 1", (action_id,),
+    ).fetchone()
+    if (original is None or original["event_kind"] != "human_action_created"
+            or str(original["actor_instance_id"] or "") != creator_id):
+        raise HumanActionStopLine("HUMAN_ACTION_MAINTENANCE_TARGET_INVALID", action_id)
+    _require_current_human_action_configuration(
+        conn, payload, recipient=str(current["recipient"]),
+    )
+    instance_id = str(record.get("actor_instance_id") or "")
+    actor = str(record.get("actor") or "")
+    instance = conn.execute(
+        "SELECT participant FROM agent_instances WHERE id=?", (instance_id,),
+    ).fetchone()
+    if (instance is None or str(instance["participant"]) != actor
+            or not maintenance_role_eligibility(
+                conn, actor_instance_id=instance_id,
+                recipient=str(current["recipient"]),
+            )):
+        raise HumanActionStopLine("HUMAN_ACTION_MAINTENANCE_ROLE_REQUIRED", action_id)
+    operation = (
+        "maintain_revise" if record["kind"] == "human_action_maintain_revised"
+        else "maintain_withdraw"
+    )
+    if operation == "maintain_withdraw":
+        conn.execute(
+            "UPDATE human_actions SET state='withdrawn',updated_utc=?,event_seq=? WHERE action_id=?",
+            (str(record["occurred_utc"]), int(record["event_seq"]), action_id),
+        )
+        return
+    if (str(current["kind"]) not in {"information", "action", "review"}
+            or json_loads(current["choice_options_json"], [])
+            or json_loads(current["questions_json"], [])
+            or current["recommended_choice_id"]):
+        raise HumanActionStopLine("HUMAN_ACTION_MAINTENANCE_KIND_INVALID", action_id)
+    previous = conn.execute(
+        "SELECT payload_json FROM human_action_revisions WHERE action_id=? "
+        "ORDER BY revision_number DESC LIMIT 1", (action_id,),
+    ).fetchone()
+    if previous is None:
+        raise HumanActionStopLine("HUMAN_ACTION_MAINTENANCE_TARGET_INVALID", action_id)
+    content = json_loads(previous["payload_json"], {})
+    _require_current_reference(conn, content["source_ref"], field="source_ref")
+    for blocker in content["blockers"]:
+        _require_current_reference(conn, blocker["blocked_ref"], field="blocker")
+    changes = payload["changes"]
+    try:
+        suffix = maintenance_clarification_suffix(
+            content["source_ref"], action_schema=content["schema"],
+        )
+    except HumanActionSchemaError as exc:
+        raise HumanActionStopLine(exc.code, exc.detail) from exc
+    for field, replacement in changes.items():
+        prior = str(current[field] or "")
+        if not prior or prior.endswith(suffix) or replacement != prior + suffix:
+            raise HumanActionStopLine(
+                "HUMAN_ACTION_MAINTENANCE_SEMANTIC_SCOPE",
+                f"changes.{field}: only generated source clarification is permitted; "
+                "substantive revisions must go to the original author",
+            )
+    # A maintenance event retains the authored action's contract and its byte
+    # ceilings. Its own 4096-byte delta field is not permission to turn a v1
+    # reason (2048 bytes) into an invalid v1 revision. Validate the complete
+    # merged authored shape before retaining the distinct maintenance hash.
+    from agent_mesh.core.human_actions import normalize_human_action_payload
+    candidate = {key: value for key, value in content.items()
+                 if key not in {"revision_sha256", "mcp_operation", "mcp_request",
+                                "expected_revision_sha256", "revision_reason"}}
+    candidate.update(changes)
+    candidate["configuration_revision_sha256"] = payload["configuration_revision_sha256"]
+    candidate["operation_key"] = payload["operation_key"]
+    candidate["expected_revision_sha256"] = str(current["revision_sha256"])
+    candidate["revision_reason"] = payload["reason"]
+    try:
+        normalize_human_action_payload(candidate, action_id=action_id,
+                                       expected_kind="human_action_revised")
+    except HumanActionSchemaError as exc:
+        raise HumanActionStopLine(exc.code, exc.detail) from exc
+    content.update(changes)
+    content.pop("mcp_operation", None)
+    content.pop("mcp_request", None)
+    content["revision_sha256"] = payload["revision_sha256"]
+    content["operation_key"] = payload["operation_key"]
+    content["configuration_revision_sha256"] = payload["configuration_revision_sha256"]
+    _insert_human_action_revision(
+        conn, record, content, revision_number=int(current["revision_number"]) + 1,
+    )
+    assignments = ",".join(f"{field}=?" for field in sorted(changes))
+    conn.execute(
+        f"UPDATE human_actions SET {assignments},revision_sha256=?,revision_number=?,"
+        "updated_utc=?,event_seq=? WHERE action_id=?",
+        (*[changes[field] for field in sorted(changes)], payload["revision_sha256"],
+         int(current["revision_number"]) + 1, str(record["occurred_utc"]),
+         int(record["event_seq"]), action_id),
+    )
+
+
+def _project_human_action_curated(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    current: sqlite3.Row,
+) -> None:
+    if str(current["state"]) != "pending":
+        raise HumanActionStopLine("HUMAN_ACTION_NOT_PENDING", str(current["action_id"]))
+    _require_current_human_action_configuration(conn, payload, recipient=str(current["recipient"]))
+    expected_curation = str(payload["expected_curation_revision_sha256"])
+    if expected_curation != str(current["curation_revision_sha256"]):
+        raise HumanActionStopLine("HUMAN_ACTION_CURATION_REVISION_STALE", str(current["action_id"]))
+    human_actor = has_persisted_direct_human_authority(
+        kind=str(record["kind"]),
+        actor=str(record.get("actor") or ""),
+        payload=payload,
+    )
+    if human_actor:
+        if str(record.get("actor") or "") != str(current["recipient"]):
+            raise HumanActionStopLine(
+                "HUMAN_ACTION_RECIPIENT_AUTHORITY_INVALID", str(record.get("actor") or "")
+            )
+        origin = "human_set"
+        pinned = 1
+    else:
+        _require_curator_authority(conn, record, current)
+        if bool(current["human_pinned"]):
+            raise HumanActionStopLine(
+                "HUMAN_ACTION_ATTENTION_HUMAN_PINNED", str(current["action_id"])
+            )
+        origin = "curated"
+        pinned = 0
+    if str(payload["attention_code"]) == "A1":
+        blockers = json_loads(current["blockers_json"], [])
+        if not blockers:
+            author_instance = conn.execute(
+                "SELECT label FROM agent_instances WHERE id=?",
+                (str(current["author_instance_id"] or ""),),
+            ).fetchone()
+            author = (
+                str(author_instance["label"])
+                if author_instance is not None
+                else str(current["author"])
+            )
+            raise HumanActionStopLine(
+                "HUMAN_ACTION_ATTENTION_INVALID",
+                "attention_code=A1 requires at least one validated blockers[] item on "
+                f"the current action; accepted item shape: {HUMAN_ACTION_BLOCKER_ITEM_SHAPE}. "
+                f"Ask original author {author} to revise {current['action_id']} with the "
+                "exact blocker and urgency.value=blocking_now using "
+                "agent-mesh human-action revise; curation cannot add blockers.",
+            )
+    count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM human_action_curations WHERE action_id=?",
+            (str(current["action_id"]),),
+        ).fetchone()[0]
+    )
+    _insert_human_action_curation(
+        conn,
+        record,
+        action_revision=str(current["revision_sha256"]),
+        config_revision=str(payload["configuration_revision_sha256"]),
+        attention_code=str(payload["attention_code"]),
+        reason=str(payload["reason"]),
+        relative_order=int(payload["relative_order"]),
+        origin=origin,
+        curation_revision=str(payload["curation_revision_sha256"]),
+        curation_number=count + 1,
+    )
+    conn.execute(
+        """
+        UPDATE human_actions SET attention_code=?, attention_reason=?, attention_origin=?,
+          attention_actor=?, attention_actor_instance_id=?, relative_order=?,
+          curation_revision_sha256=?, human_pinned=?, updated_utc=?, event_seq=?
+        WHERE action_id=?
+        """,
+        (
+            str(payload["attention_code"]),
+            str(payload["reason"]),
+            origin,
+            str(record.get("actor") or ""),
+            str(record.get("actor_instance_id") or ""),
+            int(payload["relative_order"]),
+            str(payload["curation_revision_sha256"]),
+            pinned,
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+            str(current["action_id"]),
+        ),
+    )
+
+
+def _project_human_action_pin_released(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    current: sqlite3.Row,
+) -> None:
+    _require_current_human_action_configuration(conn, payload, recipient=str(current["recipient"]))
+    _require_direct_recipient(record, payload, current)
+    if not bool(current["human_pinned"]):
+        raise HumanActionStopLine("HUMAN_ACTION_ATTENTION_NOT_PINNED", str(current["action_id"]))
+    conn.execute(
+        "UPDATE human_actions SET human_pinned=0, attention_origin='human_released', "
+        "updated_utc=?, event_seq=? WHERE action_id=?",
+        (str(record["occurred_utc"]), int(record["event_seq"]), str(current["action_id"])),
+    )
+
+
+def _project_human_action_response(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    current: sqlite3.Row,
+) -> None:
+    if str(current["state"]) != "pending":
+        raise HumanActionStopLine("HUMAN_ACTION_NOT_PENDING", str(current["action_id"]))
+    _require_current_human_action_configuration(conn, payload, recipient=str(current["recipient"]))
+    questions = json_loads(current["questions_json"], [])
+    if questions and payload["schema"] != HUMAN_ACTION_RESPONSE_SCHEMA_V3:
+        raise HumanActionStopLine("HUMAN_ACTION_GROUPED_RESPONSE_REQUIRED", str(current["action_id"]))
+    if payload["schema"] == HUMAN_ACTION_RESPONSE_SCHEMA_V3:
+        if current["contract_version"] not in {HUMAN_ACTION_SCHEMA_V2, HUMAN_ACTION_SCHEMA_V3} or current["kind"] != "choice" or not questions:
+            raise HumanActionStopLine("HUMAN_ACTION_GROUPED_REVISION_INVALID", str(current["action_id"]))
+        if payload["response_origin"] != "direct_recipient":
+            raise HumanActionStopLine("HUMAN_ACTION_GROUPED_DIRECT_RECIPIENT_REQUIRED", str(current["action_id"]))
+        _require_direct_recipient(record, payload, current)
+        _require_current_reference(conn, json_loads(current["source_ref_json"], {}), field="source_ref")
+        answers = payload["selected_answers"]
+        if len(answers) != len(questions):
+            raise HumanActionStopLine("HUMAN_ACTION_GROUPED_ANSWERS_INCOMPLETE", str(current["action_id"]))
+        for answer, question in zip(answers, questions):
+            matching = next((option for option in question["options"] if option["id"] == answer["selected_choice_id"]), None)
+            if answer["question_id"] != question["id"] or matching is None or answer["selected_option"] != matching:
+                raise HumanActionStopLine("HUMAN_ACTION_CHOICE_REVISION_STALE", str(current["action_id"]))
+        resolution = {"kind": "human_action_response_event", "event_id": str(record["event_id"])}
+        conn.execute(
+            "UPDATE human_actions SET state='resolved', resolution_ref_json=?, resolved_by=?, "
+            "resolved_utc=?, response_origin='direct_recipient', response_text=NULL, response_ref_json=NULL, "
+            "selected_choice_id=NULL, selected_choice_json=NULL, selected_answers_json=?, updated_utc=?, event_seq=? "
+            "WHERE action_id=?",
+            (json_dumps(resolution), str(record.get("actor") or ""), str(record["occurred_utc"]),
+             json_dumps(answers), str(record["occurred_utc"]), int(record["event_seq"]), str(current["action_id"])),
+        )
+        return
+    origin = str(payload["response_origin"])
+    if origin == "direct_recipient":
+        _require_direct_recipient(record, payload, current)
+        if str(current["kind"]) == "approval":
+            raise HumanActionStopLine(
+                "HUMAN_ACTION_APPROVAL_NATIVE_EVIDENCE_REQUIRED",
+                str(current["action_id"]),
+            )
+        selected_choice_id = str(payload.get("selected_choice_id") or "")
+        selected_choice = payload.get("selected_choice")
+        if selected_choice_id:
+            if str(current["kind"]) != "choice":
+                raise HumanActionStopLine(
+                    "HUMAN_ACTION_CHOICE_RESPONSE_INVALID",
+                    "typed selections are available only for choice actions",
+                )
+            options = json_loads(current["choice_options_json"], [])
+            matching = next(
+                (
+                    option
+                    for option in options
+                    if isinstance(option, dict)
+                    and str(option.get("id") or "") == selected_choice_id
+                ),
+                None,
+            )
+            if matching is None or selected_choice != matching:
+                raise HumanActionStopLine(
+                    "HUMAN_ACTION_CHOICE_REVISION_STALE",
+                    "the selected option is not part of the exact current action revision",
+                )
+        resolution = {
+            "kind": "human_action_response_event",
+            "event_id": str(record["event_id"]),
+        }
+        conn.execute(
+            """
+            UPDATE human_actions SET state='resolved', resolution_ref_json=?,
+              resolved_by=?, resolved_utc=?, response_origin=?, response_text=?,
+              response_ref_json=NULL, selected_choice_id=?, selected_choice_json=?,
+              updated_utc=?, event_seq=? WHERE action_id=?
+            """,
+            (
+                json_dumps(resolution),
+                str(record.get("actor") or ""),
+                str(record["occurred_utc"]),
+                origin,
+                str(payload["response_text"]),
+                selected_choice_id or None,
+                json_dumps(selected_choice) if selected_choice_id else None,
+                str(record["occurred_utc"]),
+                int(record["event_seq"]),
+                str(current["action_id"]),
+            ),
+        )
+    else:
+        _require_current_reference(conn, payload["response_ref"], field="response_ref")
+        conn.execute(
+            "UPDATE human_actions SET response_origin=?, response_text=NULL, "
+            "response_ref_json=?, selected_choice_id=NULL, selected_choice_json=NULL, "
+            "updated_utc=?, event_seq=? WHERE action_id=?",
+            (
+                origin,
+                json_dumps(payload["response_ref"]),
+                str(record["occurred_utc"]),
+                int(record["event_seq"]),
+                str(current["action_id"]),
+            ),
+        )
+
+
+def _project_human_action_resolution(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    current: sqlite3.Row,
+) -> None:
+    if str(current["state"]) != "pending":
+        raise HumanActionStopLine("HUMAN_ACTION_NOT_PENDING", str(current["action_id"]))
+    if json_loads(current["questions_json"], []):
+        raise HumanActionStopLine("HUMAN_ACTION_GROUPED_RESPONSE_REQUIRED", str(current["action_id"]))
+    if str(current["kind"]) == "approval":
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_APPROVAL_NATIVE_EVIDENCE_REQUIRED", str(current["action_id"])
+        )
+    _require_current_human_action_configuration(conn, payload, recipient=str(current["recipient"]))
+    _require_direct_recipient(record, payload, current)
+    _require_current_reference(conn, payload["resolution_ref"], field="resolution_ref")
+    conn.execute(
+        """
+        UPDATE human_actions SET state='resolved', resolution_ref_json=?, resolved_by=?,
+          resolved_utc=?, updated_utc=?, event_seq=? WHERE action_id=?
+        """,
+        (
+            json_dumps(payload["resolution_ref"]),
+            str(record.get("actor") or ""),
+            str(record["occurred_utc"]),
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+            str(current["action_id"]),
+        ),
+    )
+
+
+def _project_human_action_withdrawal(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    current: sqlite3.Row,
+) -> None:
+    if str(current["state"]) == "withdrawn":
+        raise HumanActionStopLine("HUMAN_ACTION_WITHDRAWN", str(current["action_id"]))
+    _require_current_human_action_configuration(conn, payload, recipient=str(current["recipient"]))
+    if has_persisted_direct_human_authority(
+        kind=str(record["kind"]), actor=str(record.get("actor") or ""), payload=payload
+    ):
+        _require_direct_recipient(record, payload, current)
+    else:
+        _require_original_human_action_author(current, record)
+    conn.execute(
+        "UPDATE human_actions SET state='withdrawn', updated_utc=?, event_seq=? WHERE action_id=?",
+        (str(record["occurred_utc"]), int(record["event_seq"]), str(current["action_id"])),
+    )
+
+
+def _project_human_action_reopen(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    current: sqlite3.Row,
+) -> None:
+    if str(current["state"]) == "pending":
+        raise HumanActionStopLine("HUMAN_ACTION_ALREADY_PENDING", str(current["action_id"]))
+    _require_current_human_action_configuration(conn, payload, recipient=str(current["recipient"]))
+    if has_persisted_direct_human_authority(
+        kind=str(record["kind"]), actor=str(record.get("actor") or ""), payload=payload
+    ):
+        _require_direct_recipient(record, payload, current)
+    else:
+        _require_original_human_action_author(current, record)
+    action_payload = json_loads(
+        conn.execute(
+            "SELECT payload_json FROM human_action_revisions WHERE action_id=? "
+            "ORDER BY revision_number DESC LIMIT 1",
+            (str(current["action_id"]),),
+        ).fetchone()[0],
+        {},
+    )
+    if (
+        str(current["kind"]) == "approval"
+        and _qualifying_approval_resolution(conn, action_payload) is not None
+    ):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_APPROVAL_ALREADY_SATISFIED", str(current["action_id"])
+        )
+    conn.execute(
+        """
+        UPDATE human_actions SET state='pending', resolution_ref_json=NULL,
+          resolved_by=NULL, resolved_utc=NULL, response_origin=NULL,
+          response_text=NULL, response_ref_json=NULL, selected_answers_json=NULL,
+          updated_utc=?, event_seq=?
+        WHERE action_id=?
+        """,
+        (str(record["occurred_utc"]), int(record["event_seq"]), str(current["action_id"])),
+    )
+
+
+def _project_handoff_event(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    config: AgentMeshConfig,
+) -> None:
+    try:
+        payload = validate_handoff_event(
+            str(record["kind"]), record.get("payload", {}), handoff_id=str(record["entity_id"])
+        )
+    except HandoffSchemaError as exc:
+        raise HandoffStopLine(exc.code, exc.detail) from exc
+    if payload is None:
+        raise HandoffStopLine("HANDOFF_EVENT_INVALID", str(record["kind"]))
+    handoff_id = str(record["entity_id"])
+    if conn.execute("SELECT 1 FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone():
+        raise HandoffStopLine("HANDOFF_ID_COLLISION", handoff_id)
+    if str(payload["project_key"]) != str(config.project_key) or str(payload["store_id"]) != str(
+        config.store_id
+    ):
+        raise HandoffStopLine("HANDOFF_PROJECT_BINDING_INVALID", handoff_id)
+    if int(payload["expected_event_seq"]) != int(record["event_seq"]) - 1 or str(
+        payload["expected_tail_event_sha256"]
+    ) != str(record.get("prev_event_hash") or ""):
+        raise HandoffStopLine("HANDOFF_STORE_GENERATION_STALE", handoff_id)
+    supersedes = str(payload.get("supersedes") or "")
+    if supersedes:
+        prior = conn.execute(
+            "SELECT lane FROM handoffs WHERE handoff_id=?", (supersedes,)
+        ).fetchone()
+        if prior is None:
+            raise HandoffStopLine("HANDOFF_SUPERSEDES_UNKNOWN", supersedes)
+        if str(prior["lane"]) != str(payload["lane"]):
+            raise HandoffStopLine("HANDOFF_LANE_MISMATCH", supersedes)
+        if conn.execute("SELECT 1 FROM handoffs WHERE supersedes=?", (supersedes,)).fetchone():
+            raise HandoffStopLine("HANDOFF_SUPERSEDES_FORK", supersedes)
+    for index, reference in enumerate(payload["refs"]):
+        _validate_handoff_reference(conn, reference, field=f"refs[{index}]")
+    for claim_index, claim in enumerate(payload["verified_completed"]):
+        for ref_index, reference in enumerate(claim["evidence_refs"]):
+            _validate_handoff_reference(
+                conn,
+                reference,
+                field=f"verified_completed[{claim_index}].evidence_refs[{ref_index}]",
+            )
+    for step_index, step in enumerate(payload.get("next_work", [])):
+        reference = step.get("backlog_ref")
+        if reference is not None:
+            _validate_handoff_reference(
+                conn,
+                reference,
+                field=f"next_work[{step_index}].backlog_ref",
+            )
+    content = {key: payload[key] for key in HANDOFF_CONTENT_FIELDS if key in payload}
+    context = {key: payload[key] for key in HANDOFF_CONTEXT_FIELDS if key in payload}
+    conn.execute(
+        """
+        INSERT INTO handoffs(
+          handoff_id, contract_version, lane, objective, verified_completed_summary,
+          verified_completed_json, stop_line, open_questions_json, next_safe_action, refs_json,
+          assumptions_json, risks_json, unverified_notes_json, context_json, supersedes,
+          git_snapshot_sha256, project_key, store_id, cursor_event_seq,
+          cursor_event_sha256, revision_sha256, authored_sha256, operation_key,
+          actor, actor_instance_id, event_id, created_utc, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            handoff_id,
+            str(payload["schema"]),
+            str(payload["lane"]),
+            str(payload["objective"]),
+            str(payload["verified_completed_summary"]),
+            json_dumps(payload["verified_completed"]),
+            str(payload["stop_line"]),
+            json_dumps(payload["open_questions"]),
+            str(payload["next_safe_action"]),
+            json_dumps(payload["refs"]),
+            json_dumps(payload["assumptions"]),
+            json_dumps(payload["risks"]),
+            json_dumps(payload["unverified_notes"]),
+            json_dumps(context),
+            supersedes,
+            str(payload.get("git_snapshot_sha256") or ""),
+            str(payload["project_key"]),
+            str(payload["store_id"]),
+            int(record["event_seq"]),
+            hash_event_line(canonical_json(record) + b"\n"),
+            str(payload["revision_sha256"]),
+            handoff_authored_sha256(content),
+            str(payload["operation_key"]),
+            str(record.get("actor") or ""),
+            str(record.get("actor_instance_id") or ""),
+            str(record["event_id"]),
+            str(record["occurred_utc"]),
+            int(record["event_seq"]),
+        ),
+    )
+    reference_rows: list[tuple[str, int, str, str]] = []
+    reference_rows.extend(
+        (handoff_id, index, "context", json_dumps(reference))
+        for index, reference in enumerate(payload["refs"])
+    )
+    for claim_index, claim in enumerate(payload["verified_completed"]):
+        reference_rows.extend(
+            (
+                handoff_id,
+                ref_index,
+                f"verified_completed:{claim_index}",
+                json_dumps(reference),
+            )
+            for ref_index, reference in enumerate(claim["evidence_refs"])
+        )
+    reference_rows.extend(
+        (handoff_id, step_index, "next_work", json_dumps(step["backlog_ref"]))
+        for step_index, step in enumerate(payload.get("next_work", []))
+        if step.get("backlog_ref") is not None
+    )
+    conn.executemany(
+        "INSERT INTO handoff_references(handoff_id, ref_index, relation, ref_json) "
+        "VALUES (?, ?, ?, ?)",
+        reference_rows,
+    )
+
+
+def _validate_handoff_reference(
+    conn: sqlite3.Connection,
+    reference: dict[str, Any],
+    *,
+    field: str,
+) -> None:
+    if str(reference.get("kind") or "") == "canonical_reference":
+        actual = _canonical_reference_revision(
+            conn,
+            str(reference.get("domain") or ""),
+            str(reference.get("public_id") or ""),
+        )
+        if actual is None:
+            raise HandoffStopLine("HANDOFF_REFERENCE_UNKNOWN", field)
+        if actual != str(reference.get("revision_sha256") or ""):
+            raise HandoffStopLine("HANDOFF_REFERENCE_REVISION_STALE", field)
+    # Artifact syntax and its recorded digest were validated by the closed
+    # schema. Present filesystem contents are admission/read concerns, never
+    # requirements for replaying a historical event.
+
+
+def _require_current_human_action_configuration(
+    conn: sqlite3.Connection,
+    payload: dict[str, Any],
+    *,
+    recipient: str,
+) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM human_action_configuration WHERE singleton_id=1").fetchone()
+    if row is None or not bool(row["enabled"]):
+        raise HumanActionStopLine("HUMAN_ACTION_DOMAIN_DISABLED", recipient)
+    supplied = str(payload["configuration_revision_sha256"])
+    if supplied != str(row["revision_sha256"]):
+        raise HumanActionStopLine("HUMAN_ACTION_CONFIG_REVISION_STALE", recipient)
+    if recipient not in set(json_loads(row["recipients_json"], [])):
+        raise HumanActionStopLine("HUMAN_ACTION_RECIPIENT_NOT_CONFIGURED", recipient)
+    return row
+
+
+def _validate_action_author(record: dict[str, Any], payload: dict[str, Any]) -> None:
+    if has_persisted_direct_human_authority(
+        kind=str(record["kind"]), actor=str(record.get("actor") or ""), payload=payload
+    ):
+        if str(record.get("actor") or "") != str(payload["recipient"]):
+            raise HumanActionStopLine(
+                "HUMAN_ACTION_RECIPIENT_AUTHORITY_INVALID", str(record.get("actor") or "")
+            )
+        return
+    if not str(record.get("actor_instance_id") or ""):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_AUTHOR_INSTANCE_REQUIRED", str(record.get("actor") or "")
+        )
+
+
+def _require_original_human_action_author(current: sqlite3.Row, record: dict[str, Any]) -> None:
+    if str(record.get("actor") or "") != str(current["author"]) or str(
+        record.get("actor_instance_id") or ""
+    ) != str(current["author_instance_id"] or ""):
+        raise HumanActionStopLine("HUMAN_ACTION_AUTHOR_MISMATCH", str(current["action_id"]))
+
+
+def _require_direct_recipient(
+    record: dict[str, Any], payload: dict[str, Any], current: sqlite3.Row
+) -> None:
+    if not has_persisted_direct_human_authority(
+        kind=str(record["kind"]), actor=str(record.get("actor") or ""), payload=payload
+    ) or str(record.get("actor") or "") != str(current["recipient"]):
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_RECIPIENT_AUTHORITY_INVALID", str(record.get("actor") or "")
+        )
+
+
+def _require_curator_authority(
+    conn: sqlite3.Connection, record: dict[str, Any], current: sqlite3.Row
+) -> None:
+    instance_id = str(record.get("actor_instance_id") or "")
+    instance = conn.execute(
+        "SELECT label, status FROM agent_instances WHERE id=?", (instance_id,)
+    ).fetchone()
+    if instance is None or str(instance["status"]) != "active":
+        raise HumanActionStopLine("HUMAN_ACTION_CURATOR_AUTHORITY_INVALID", instance_id)
+    config_row = conn.execute(
+        "SELECT curators_json FROM human_action_configuration WHERE singleton_id=1"
+    ).fetchone()
+    curators = json_loads(config_row["curators_json"], []) if config_row else []
+    handle = str(instance["label"])
+    authorized = any(
+        str(item.get("instance_handle") or "") == handle
+        and str(current["recipient"]) in set(item.get("recipients", []))
+        for item in curators
+        if isinstance(item, dict)
+    )
+    if not authorized:
+        raise HumanActionStopLine("HUMAN_ACTION_CURATOR_AUTHORITY_INVALID", handle)
+
+
+def _require_current_human_action_revision(current: sqlite3.Row, payload: dict[str, Any]) -> None:
+    if str(payload["expected_revision_sha256"]) != str(current["revision_sha256"]):
+        raise HumanActionStopLine("HUMAN_ACTION_REVISION_STALE", str(current["action_id"]))
+
+
+def _insert_human_action_revision(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    revision_number: int,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO human_action_revisions(
+          action_id, revision_number, revision_sha256, operation_key, payload_json,
+          authored_utc, author, author_instance_id, event_id, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(record["entity_id"]),
+            revision_number,
+            str(payload["revision_sha256"]),
+            str(payload["operation_key"]),
+            json_dumps(payload),
+            str(record["occurred_utc"]),
+            str(record.get("actor") or ""),
+            str(record.get("actor_instance_id") or ""),
+            str(record["event_id"]),
+            int(record["event_seq"]),
+        ),
+    )
+
+
+def _insert_human_action_curation(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    *,
+    action_revision: str,
+    config_revision: str,
+    attention_code: str,
+    reason: str,
+    relative_order: int,
+    origin: str,
+    curation_revision: str,
+    curation_number: int,
+) -> None:
+    if attention_code not in ATTENTION_CODES:
+        raise HumanActionStopLine("HUMAN_ACTION_ATTENTION_INVALID", attention_code)
+    conn.execute(
+        """
+        INSERT INTO human_action_curations(
+          action_id, curation_number, curation_revision_sha256,
+          action_revision_sha256, configuration_revision, attention_code,
+          reason, relative_order, origin, actor, actor_instance_id,
+          occurred_utc, event_id, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(record["entity_id"]),
+            curation_number,
+            curation_revision,
+            action_revision,
+            config_revision,
+            attention_code,
+            reason,
+            relative_order,
+            origin,
+            str(record.get("actor") or ""),
+            str(record.get("actor_instance_id") or ""),
+            str(record["occurred_utc"]),
+            str(record["event_id"]),
+            int(record["event_seq"]),
+        ),
+    )
+
+
+def _require_current_reference(
+    conn: sqlite3.Connection, reference: dict[str, Any], *, field: str
+) -> None:
+    if str(reference.get("kind") or "") == "external_reference":
+        return
+    domain = str(reference.get("domain") or "")
+    public_id = str(reference.get("public_id") or "")
+    expected = str(reference.get("revision_sha256") or "")
+    actual = _canonical_reference_revision(conn, domain, public_id)
+    if actual is None:
+        raise HumanActionStopLine("HUMAN_ACTION_REFERENCE_UNKNOWN", f"{field}:{domain}:{public_id}")
+    if actual != expected:
+        raise HumanActionStopLine(
+            "HUMAN_ACTION_REFERENCE_REVISION_STALE", f"{field}:{domain}:{public_id}"
+        )
+
+
+def _canonical_reference_revision(
+    conn: sqlite3.Connection, domain: str, public_id: str
+) -> str | None:
+    if domain == "decision":
+        dec_ulid = resolve_decision(conn, public_id)
+        row = (
+            conn.execute("SELECT * FROM decisions WHERE dec_ulid=?", (dec_ulid,)).fetchone()
+            if dec_ulid
+            else None
+        )
+        return decision_revision_sha_from_projection(conn, row) if row is not None else None
+    if domain in {"request", "response"}:
+        kind = "request" if domain == "request" else "response"
+        row = conn.execute(
+            "SELECT body_sha FROM messages WHERE id=? AND kind=?", (public_id, kind)
+        ).fetchone()
+        return str(row["body_sha"]) if row is not None else None
+    if domain == "agent_ruling":
+        row = conn.execute(
+            "SELECT revision_sha256 FROM agent_rulings WHERE ruling_id=?", (public_id,)
+        ).fetchone()
+        return str(row["revision_sha256"]) if row is not None else None
+    if domain == "human_action":
+        row = conn.execute(
+            "SELECT revision_sha256 FROM human_actions WHERE action_id=?", (public_id,)
+        ).fetchone()
+        return str(row["revision_sha256"]) if row is not None else None
+    if domain == "handoff":
+        row = conn.execute(
+            "SELECT revision_sha256 FROM handoffs WHERE handoff_id=?", (public_id,)
+        ).fetchone()
+        return str(row["revision_sha256"]) if row is not None else None
+    if domain == "backlog":
+        row = conn.execute("SELECT * FROM backlog_items WHERE id=?", (public_id,)).fetchone()
+        return _row_revision("agent-mesh.backlog-projection-ref.v1", row)
+    if domain == "review_assurance":
+        row = conn.execute(
+            "SELECT * FROM review_assurances WHERE assurance_id=?", (public_id,)
+        ).fetchone()
+        return _row_revision("agent-mesh.review-assurance-projection-ref.v1", row)
+    return None
+
+
+def _row_revision(domain: str, row: sqlite3.Row | None) -> str | None:
+    if row is None:
+        return None
+    material = {key: row[key] for key in row.keys() if key not in {"event_seq", "updated_utc"}}
+    digest = hashlib.sha256()
+    digest.update(domain.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(canonical_json(material))
+    return digest.hexdigest()
+
+
+def _qualifying_approval_resolution(
+    conn: sqlite3.Connection, payload: dict[str, Any]
+) -> dict[str, Any] | None:
+    if str(payload.get("kind") or "") != "approval":
+        return None
+    source = payload.get("source_ref", {})
+    if not isinstance(source, dict) or str(source.get("domain") or "") != "decision":
+        return None
+    dec_ulid = resolve_decision(conn, str(source.get("public_id") or ""))
+    if dec_ulid is None:
+        return None
+    decision = conn.execute("SELECT * FROM decisions WHERE dec_ulid=?", (dec_ulid,)).fetchone()
+    if decision is None or str(decision["status"]) not in {"accepted", "in_force"}:
+        return None
+    if decision_revision_sha_from_projection(conn, decision) != str(
+        source.get("revision_sha256") or ""
+    ):
+        return None
+    meta = json_loads(decision["meta_json"], {})
+    log = meta.get("event_log", []) if isinstance(meta, dict) else []
+    matching = [
+        item
+        for item in log
+        if isinstance(item, dict)
+        and item.get("kind") == "decision_accepted"
+        and isinstance(item.get("payload"), dict)
+        and item["payload"].get("approved_revision_sha") == source.get("revision_sha256")
+    ]
+    if not matching:
+        return None
+    completion = matching[-1]
+    acceptance_payload = completion["payload"]
+    return {
+        "kind": "decision_acceptance_event",
+        "decision_id": str(source.get("public_id") or ""),
+        "decision_revision_sha256": str(source.get("revision_sha256") or ""),
+        "event_id": str(completion.get("event_id") or ""),
+        "event_seq": int(completion.get("event_seq") or 0),
+        "actor": str(acceptance_payload.get("accepted_by") or ""),
+        "occurred_utc": str(completion.get("occurred_utc") or ""),
+    }
+
+
+def _resolve_matching_approval_actions(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    dec_ulid: str,
+    config: AgentMeshConfig,
+) -> None:
+    decision = conn.execute("SELECT * FROM decisions WHERE dec_ulid=?", (dec_ulid,)).fetchone()
+    if decision is None or str(decision["status"]) not in {"accepted", "in_force"}:
+        return
+    revision = decision_revision_sha_from_projection(conn, decision)
+    if not revision:
+        return
+    rows = conn.execute(
+        "SELECT action_id, source_ref_json FROM human_actions "
+        "WHERE state='pending' AND kind='approval' ORDER BY created_utc, action_id"
+    ).fetchall()
+    for row in rows:
+        source = json_loads(row["source_ref_json"], {})
+        if not isinstance(source, dict) or (
+            str(source.get("domain") or "") != "decision"
+            or str(source.get("public_id") or "") != str(decision["human_id"])
+            or str(source.get("revision_sha256") or "") != revision
+        ):
+            continue
+        resolution = {
+            "kind": "decision_acceptance_event",
+            "decision_id": str(decision["human_id"]),
+            "decision_revision_sha256": revision,
+            "event_id": str(record["event_id"]),
+            "event_seq": int(record["event_seq"]),
+            "actor": str(record["payload"].get("accepted_by") or ""),
+            "occurred_utc": str(record["occurred_utc"]),
+        }
+        conn.execute(
+            """
+            UPDATE human_actions SET state='resolved', resolution_ref_json=?,
+              resolved_by=?, resolved_utc=?, updated_utc=?, event_seq=?
+            WHERE action_id=?
+            """,
+            (
+                json_dumps(resolution),
+                resolution["actor"],
+                resolution["occurred_utc"],
+                resolution["occurred_utc"],
+                int(record["event_seq"]),
+                str(row["action_id"]),
+            ),
+        )
+        _insert_agent_outcome_notification(
+            conn,
+            config,
+            action_id=str(row["action_id"]),
+            terminal_event_id=str(record["event_id"]),
+            terminal_event_seq=int(record["event_seq"]),
+            projected_event_seq=int(record["event_seq"]),
+            outcome="resolved",
+            occurred_utc=str(record["occurred_utc"]),
+        )
+
+
+def _agent_ruling_row_values(
+    record: dict[str, Any],
+    payload: dict[str, Any],
+) -> tuple[Any, ...]:
+    return (
+        str(record["entity_id"]),
+        AGENT_RULING_SCHEMA,
+        str(record.get("actor") or ""),
+        str(record.get("actor_instance_id") or ""),
+        str(payload["authority_basis"][0]["request_id"]),
+        str(payload["question"]),
+        str(payload["ruling"]),
+        json_dumps(payload["targets"]),
+        str(payload["reversibility"]),
+        str(payload["disposition"]),
+        json_dumps(payload["assumptions"]),
+        int(bool(payload["assumptions_none"])),
+        json_dumps(payload["authority_basis"]),
+        json_dumps(payload["work_ref"]),
+        str(payload.get("revisit_condition") or ""),
+        json_dumps(payload.get("alternatives_considered", [])),
+        str(payload.get("rationale") or ""),
+        str(payload.get("expected_consequence") or ""),
+        str(payload.get("verification") or ""),
+        json_dumps(payload.get("evidence_refs", [])),
+        str(payload["revision_sha256"]),
+        str(record["occurred_utc"]),
+        str(record["occurred_utc"]),
+        int(record["event_seq"]),
+    )
+
+
+def _insert_agent_ruling_revision(
+    conn,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    revision_number: int,
+) -> None:
+    try:
+        conn.execute(
+            """
+            INSERT INTO agent_ruling_revisions(
+              ruling_id, revision_number, revision_sha256, operation_key,
+              payload_json, authored_utc, author, author_instance_id, event_id, event_seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(record["entity_id"]),
+                revision_number,
+                str(payload["revision_sha256"]),
+                str(payload["operation_key"]),
+                json_dumps(payload),
+                str(record["occurred_utc"]),
+                str(record.get("actor") or ""),
+                str(record.get("actor_instance_id") or ""),
+                str(record["event_id"]),
+                int(record["event_seq"]),
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise AgentRulingStopLine(
+            "AGENT_RULING_OPERATION_DUPLICATE",
+            str(payload["operation_key"]),
+        ) from exc
+
+
+def _validate_open_request_ruling_authority(
+    conn,
+    record: dict[str, Any],
+    payload: dict[str, Any],
+) -> None:
+    basis = payload["authority_basis"][0]
+    request_id = str(basis["request_id"])
+    request = conn.execute(
+        "SELECT * FROM messages WHERE id=? AND kind='request'",
+        (request_id,),
+    ).fetchone()
+    if request is None:
+        raise AgentRulingStopLine("AGENT_RULING_AUTHORITY_REQUEST_UNKNOWN", request_id)
+    if str(request["status"]) != "open":
+        raise AgentRulingStopLine("AGENT_RULING_AUTHORITY_REQUEST_CLOSED", request_id)
+    meta = json_loads(request["meta_json"], {})
+    if not isinstance(meta, dict) or not isinstance(meta.get("ruling_scope"), dict):
+        raise AgentRulingStopLine("AGENT_RULING_AUTHORITY_SCOPE_MISSING", request_id)
+    authority_revision = str(meta.get("ruling_scope_revision_sha256") or "")
+    if str(basis["authority_revision_sha256"]) != authority_revision:
+        raise AgentRulingStopLine("AGENT_RULING_AUTHORITY_REVISION_STALE", request_id)
+    work_ref = payload["work_ref"]
+    if (
+        str(work_ref["domain"]) != "request"
+        or str(work_ref["public_id"]) != request_id
+        or str(work_ref["revision_sha256"]) != authority_revision
+    ):
+        raise AgentRulingStopLine("AGENT_RULING_WORK_REFERENCE_INVALID", request_id)
+    actor_instance_id = str(record.get("actor_instance_id") or "")
+    target_instance_id = str(meta.get("ruling_scope_target_instance_id") or "")
+    if not actor_instance_id or actor_instance_id != target_instance_id:
+        raise AgentRulingStopLine(
+            "AGENT_RULING_AUTHOR_INSTANCE_INVALID",
+            actor_instance_id or "missing",
+        )
+    scope = meta["ruling_scope"]
+    target_instance = resolve_agent_instance(conn, str(scope["instance_handle"]))
+    if (
+        target_instance is None
+        or str(target_instance["id"]) != actor_instance_id
+        or str(target_instance["status"]) != "active"
+    ):
+        raise AgentRulingStopLine(
+            "AGENT_RULING_AUTHOR_INSTANCE_INVALID",
+            str(scope["instance_handle"]),
+        )
+    disposition = str(payload["disposition"])
+    if disposition == "action_already_completed":
+        raise AgentRulingStopLine(
+            "AGENT_RULING_EXECUTION_AUTHORITY_UNSUPPORTED",
+            disposition,
+        )
+    if disposition not in set(scope["allowed_dispositions"]):
+        raise AgentRulingStopLine(
+            "AGENT_RULING_DISPOSITION_OUT_OF_SCOPE",
+            disposition,
+        )
+    permitted_targets = {target_identity(target) for target in scope["targets"]}
+    requested_targets = {target_identity(target) for target in payload["targets"]}
+    if not requested_targets.issubset(permitted_targets):
+        raise AgentRulingStopLine(
+            "AGENT_RULING_TARGET_OUT_OF_SCOPE",
+            request_id,
+        )
+    expires_utc = str(scope.get("expires_utc") or "")
+    if expires_utc and utc_is_expired(
+        expires_utc,
+        at_utc=str(record["occurred_utc"]),
+    ):
+        raise AgentRulingStopLine("AGENT_RULING_AUTHORITY_EXPIRED", request_id)
+
+
+def _require_current_ruling_revision(current, payload: dict[str, Any]) -> None:
+    expected = str(payload.get("expected_revision_sha256") or "")
+    if expected != str(current["revision_sha256"]):
+        raise AgentRulingStopLine(
+            "AGENT_RULING_REVISION_STALE",
+            str(current["ruling_id"]),
+        )
+
+
+def _require_original_ruling_author(current, record: dict[str, Any]) -> None:
+    if str(record.get("actor") or "") != str(current["author"]) or str(
+        record.get("actor_instance_id") or ""
+    ) != str(current["author_instance_id"]):
+        raise AgentRulingStopLine(
+            "AGENT_RULING_AUTHOR_MISMATCH",
+            str(current["ruling_id"]),
+        )
 
 
 def _project_res_posted(conn, record: dict[str, Any]) -> None:
@@ -1994,6 +4779,30 @@ def _project_res_posted(conn, record: dict[str, Any]) -> None:
         status="posted",
         meta=meta,
     )
+    lifecycle = conn.execute(
+        "SELECT lifecycle_state, opened_event_seq FROM request_lifecycle WHERE request_id=?",
+        (request_id,),
+    ).fetchone()
+    if (
+        lifecycle is not None
+        and str(lifecycle["lifecycle_state"]) != "closed"
+        and int(record["event_seq"]) > int(lifecycle["opened_event_seq"])
+    ):
+        conn.execute(
+            "UPDATE request_lifecycle SET lifecycle_state='response_recorded', "
+            "latest_response_id=?, latest_response_event_seq=?, latest_response_utc=?, "
+            "activity_event_seq=?, activity_utc=?, hygiene_action=NULL, "
+            "hygiene_until_utc=NULL, hygiene_reason=NULL, hygiene_actor=NULL, "
+            "hygiene_event_seq=NULL, hygiene_utc=NULL WHERE request_id=?",
+            (
+                record["entity_id"],
+                record["event_seq"],
+                record["occurred_utc"],
+                record["event_seq"],
+                record["occurred_utc"],
+                request_id,
+            ),
+        )
     _insert_refs(conn, record["entity_id"], payload.get("refs", []))
     _project_message_provenance(
         conn,
@@ -2126,6 +4935,74 @@ def _project_req_status_changed(conn, record: dict[str, Any]) -> None:
             record["entity_id"],
         ),
     )
+    if to_status == "closed":
+        conn.execute(
+            "UPDATE request_lifecycle SET lifecycle_state='closed', "
+            "closed_event_seq=?, closed_utc=?, activity_event_seq=?, activity_utc=?, "
+            "hygiene_action=NULL, hygiene_until_utc=NULL, hygiene_reason=NULL, "
+            "hygiene_actor=NULL, hygiene_event_seq=NULL, hygiene_utc=NULL WHERE request_id=?",
+            (
+                record["event_seq"],
+                record["occurred_utc"],
+                record["event_seq"],
+                record["occurred_utc"],
+                record["entity_id"],
+            ),
+        )
+    else:
+        conn.execute(
+            "UPDATE request_lifecycle SET lifecycle_state='waiting_for_response', "
+            "opened_event_seq=?, opened_utc=?, latest_response_id=NULL, "
+            "latest_response_event_seq=NULL, latest_response_utc=NULL, "
+            "closed_event_seq=NULL, closed_utc=NULL, activity_event_seq=?, activity_utc=?, "
+            "hygiene_action=NULL, hygiene_until_utc=NULL, hygiene_reason=NULL, "
+            "hygiene_actor=NULL, hygiene_event_seq=NULL, hygiene_utc=NULL WHERE request_id=?",
+            (
+                record["event_seq"],
+                record["occurred_utc"],
+                record["event_seq"],
+                record["occurred_utc"],
+                record["entity_id"],
+            ),
+        )
+
+
+def _project_req_hygiene_changed(conn, record: dict[str, Any]) -> None:
+    request_id = str(record["entity_id"])
+    payload = validate_request_hygiene_payload(record["payload"], request_id=request_id)
+    row = conn.execute(
+        "SELECT lifecycle_state FROM request_lifecycle WHERE request_id=?",
+        (request_id,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"REQUEST_HYGIENE_UNKNOWN: {request_id}")
+    if str(row["lifecycle_state"]) != "response_recorded":
+        raise RuntimeError(f"REQUEST_HYGIENE_STATE_INVALID: {request_id}")
+    latest = conn.execute(
+        "SELECT latest_response_id FROM request_lifecycle WHERE request_id=?",
+        (request_id,),
+    ).fetchone()
+    if (
+        latest is None
+        or str(latest["latest_response_id"] or "") != payload["expected_latest_response_id"]
+    ):
+        raise RuntimeError(f"REQUEST_HYGIENE_RESPONSE_STALE: {request_id}")
+    conn.execute(
+        "UPDATE request_lifecycle SET hygiene_action=?, hygiene_until_utc=?, "
+        "hygiene_reason=?, hygiene_actor=?, hygiene_event_seq=?, hygiene_utc=?, "
+        "activity_event_seq=?, activity_utc=? WHERE request_id=?",
+        (
+            payload["action"],
+            payload["until_utc"] or None,
+            payload["reason"],
+            payload["actor"],
+            record["event_seq"],
+            record["occurred_utc"],
+            record["event_seq"],
+            record["occurred_utc"],
+            request_id,
+        ),
+    )
 
 
 def _insert_message(
@@ -2164,7 +5041,7 @@ def _insert_message(
         except ReviewResponseError:
             pass
         else:
-            projected_envelope = {
+            projected_envelope: dict[str, Any] = {
                 "policy_id": envelope.policy_id,
                 "policy_digest": envelope.policy_digest,
                 "subject_digest": envelope.subject_digest,
@@ -2172,6 +5049,10 @@ def _insert_message(
                 "finding_counts": envelope.finding_counts,
                 "artifact_paths": list(envelope.artifact_paths),
             }
+            if envelope.inline_findings:
+                projected_envelope["inline_findings"] = [
+                    dict(item) for item in envelope.inline_findings
+                ]
             if envelope.replaces_response_id:
                 projected_envelope["replaces_response_id"] = envelope.replaces_response_id
             review_envelope_json = json_dumps(projected_envelope)
@@ -2437,6 +5318,14 @@ def _project_backlog_item_upserted(conn, record: dict[str, Any], config: AgentMe
     if not isinstance(refs, list):
         refs = []
     workflow_origin = project_workflow_origin(payload)
+    human_attention = None
+    if "human_attention" in payload:
+        try:
+            human_attention = normalize_backlog_human_attention(payload["human_attention"])
+        except BacklogAttentionError as exc:
+            raise ValueError(str(exc)) from exc
+        if human_attention["required"] and human_attention["recipient"] not in config.participants:
+            raise ValueError("backlog human_attention recipient must be a configured participant")
     raw_owner_instance_id = payload.get("owner_instance_id")
     owner_instance_id = (
         str(raw_owner_instance_id).strip() if raw_owner_instance_id is not None else ""
@@ -2477,6 +5366,10 @@ def _project_backlog_item_upserted(conn, record: dict[str, Any], config: AgentMe
             "review_gate",
         }
     }
+    if backlog_status_is_terminal(next_status):
+        meta.pop("human_attention", None)
+    elif human_attention is not None:
+        meta["human_attention"] = human_attention
     conn.execute(
         """
         INSERT INTO backlog_items(
@@ -2583,6 +5476,331 @@ def _project_backlog_event_recorded(conn, record: dict[str, Any]) -> None:
     )
 
 
+def _project_backlog_referral_v2(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+    config: AgentMeshConfig,
+) -> None:
+    """Replay one D035 event without opening foreign state or mutable registries."""
+
+    kind = str(record["kind"])
+    payload = record.get("payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError("backlog referral payload must be an object")
+    try:
+        if kind == SOURCE_INTENT_EVENT_KIND:
+            intent = parse_source_intent(payload)
+            if (
+                str(record.get("entity_id") or "") != intent.source_backlog_id
+                or str(record.get("thread_id") or "") != intent.source_backlog_id
+                or str(record.get("actor") or "") != intent.source_participant
+                or not str(record.get("actor_instance_id") or "")
+                or config.store_id != intent.source_store_id
+            ):
+                raise BacklogReferralV2Error(
+                    "BACKLOG_REFERRAL_SOURCE_ENVELOPE_MISMATCH",
+                    "source intent envelope does not match its immutable authority",
+                )
+            # Source revision freshness is an append-time CAS under the source
+            # lock. Historical replay binds the immutable intent and envelope;
+            # later source-item edits must not invalidate the existing log.
+            prior = conn.execute(
+                "SELECT details_json FROM backlog_events WHERE event_type=? "
+                "AND json_extract(details_json, '$.intent.operation_key')=?",
+                (SOURCE_INTENT_EVENT_KIND, intent.operation_key),
+            ).fetchone()
+            if prior is not None:
+                prior_details = json_loads(prior["details_json"], {})
+                if prior_details.get("intent") != intent.as_dict():
+                    raise BacklogReferralV2Error(
+                        "BACKLOG_REFERRAL_INTENT_CONFLICT",
+                        "operation key is already bound to different intent",
+                    )
+                return
+            _project_backlog_event_recorded(
+                conn,
+                {
+                    **record,
+                    "payload": {
+                        "item_id": intent.source_backlog_id,
+                        "event_type": SOURCE_INTENT_EVENT_KIND,
+                        "details": {
+                            "intent": intent.as_dict(),
+                            "event_sha256": hash_event_line(canonical_json(record) + b"\n"),
+                        },
+                    },
+                },
+            )
+            return
+
+        if kind == SOURCE_COMPLETION_EVENT_KIND:
+            completion = parse_source_completion_receipt(payload)
+            if (
+                str(record.get("entity_id") or "") != completion.source_backlog_id
+                or str(record.get("thread_id") or "") != completion.source_backlog_id
+                or str(record.get("actor") or "") != completion.source_participant
+                or not str(record.get("actor_instance_id") or "")
+                or config.store_id != completion.source_store_id
+            ):
+                raise BacklogReferralV2Error(
+                    "BACKLOG_REFERRAL_SOURCE_ENVELOPE_MISMATCH",
+                    "source completion envelope does not match its receipt",
+                )
+            prior = conn.execute(
+                "SELECT details_json FROM backlog_events WHERE event_id=? AND item_id=? "
+                "AND event_type=?",
+                (
+                    completion.source_intent_event_id,
+                    completion.source_backlog_id,
+                    SOURCE_INTENT_EVENT_KIND,
+                ),
+            ).fetchone()
+            prior_details = json_loads(prior["details_json"], {}) if prior is not None else {}
+            raw_intent = prior_details.get("intent")
+            if not isinstance(raw_intent, Mapping):
+                raise BacklogReferralV2Error(
+                    "BACKLOG_REFERRAL_SOURCE_INTENT_MISSING",
+                    "completion has no exact source intent",
+                )
+            intent = parse_source_intent(raw_intent)
+            if (
+                prior_details.get("event_sha256") != completion.source_intent_event_sha256
+                or completion.referral_id != intent.referral_id
+                or completion.operation_digest != intent.operation_digest
+                or completion.target_store_id != intent.target_store_id
+                or completion.target_item_id != intent.target_item_id
+            ):
+                raise BacklogReferralV2Error(
+                    "BACKLOG_REFERRAL_COMPLETION_CONFLICT",
+                    "completion does not match its source intent",
+                )
+            existing = conn.execute(
+                "SELECT details_json FROM backlog_events WHERE event_type=? "
+                "AND json_extract(details_json, '$.completion.referral_id')=?",
+                (SOURCE_COMPLETION_EVENT_KIND, completion.referral_id),
+            ).fetchone()
+            if existing is not None:
+                details = json_loads(existing["details_json"], {})
+                if details.get("completion") != completion.as_dict():
+                    raise BacklogReferralV2Error(
+                        "BACKLOG_REFERRAL_COMPLETION_CONFLICT",
+                        "referral already has a different completion",
+                    )
+                return
+            _project_backlog_event_recorded(
+                conn,
+                {
+                    **record,
+                    "payload": {
+                        "item_id": completion.source_backlog_id,
+                        "event_type": SOURCE_COMPLETION_EVENT_KIND,
+                        "details": {"completion": completion.as_dict()},
+                    },
+                },
+            )
+            return
+
+        receipt = validate_target_event_replay(
+            payload,
+            event_kind=kind,
+            event_actor=str(record.get("actor") or ""),
+            actor_instance_id=str(record.get("actor_instance_id") or ""),
+            entity_id=str(record.get("entity_id") or ""),
+            receiving_store_id=config.store_id,
+        )
+        if str(record.get("thread_id") or "") != receipt.target_item_id:
+            raise BacklogReferralV2Error(
+                "BACKLOG_REFERRAL_TARGET_ITEM_MISMATCH",
+                "target event thread does not match its receipt",
+            )
+        if kind == TARGET_CREATE_EVENT_KIND:
+            refs = [
+                {"type": "referral", "value": receipt.referral_id},
+                {"type": "source_project", "value": receipt.source_project_key},
+                {"type": "source_store", "value": receipt.source_store_id},
+                {
+                    "type": "source_backlog",
+                    "value": f"{receipt.source_project_key}:{receipt.source_backlog_id}",
+                },
+                {"type": "source_event", "value": receipt.source_intent_event_id},
+                {"type": "origin", "value": "external-input"},
+            ]
+            _project_backlog_item_upserted(
+                conn,
+                {
+                    **record,
+                    "payload": {
+                        "id": receipt.target_item_id,
+                        "title": payload["title"],
+                        "item_type": payload["item_type"],
+                        "summary": payload["summary"],
+                        "status": "triaged",
+                        "disposition": "needs-investigation",
+                        "lane": "triage",
+                        "notes": receipt.ownership_reason,
+                        "workflow_origin": "external-input",
+                        "refs": refs,
+                        "write_intent": "create",
+                        "external_referral_validation_receipt": receipt.as_dict(),
+                    },
+                },
+                config,
+            )
+            return
+
+        if receipt.action != ACTION_LINK:
+            raise BacklogReferralV2Error(
+                "BACKLOG_REFERRAL_ACTION_MISMATCH", "target link receipt action is invalid"
+            )
+        row = conn.execute(
+            "SELECT * FROM backlog_items WHERE id=?", (receipt.target_item_id,)
+        ).fetchone()
+        if row is None:
+            raise BacklogReferralV2Error(
+                "BACKLOG_REFERRAL_TARGET_ITEM_MISSING", "selected target item is unavailable"
+            )
+        # The selected row revision is an append-time compare-and-swap.  Replay
+        # must not recompute it from today's projection recipe: a later derived
+        # column or metadata change cannot invalidate an already committed
+        # append-only link.  The target-local receipt remains immutable replay
+        # evidence, while events.append_event enforces the CAS under the lock.
+        refs = (
+            ("referral", receipt.referral_id),
+            ("source_project", receipt.source_project_key),
+            ("source_store", receipt.source_store_id),
+            (
+                "source_backlog",
+                f"{receipt.source_project_key}:{receipt.source_backlog_id}",
+            ),
+            ("source_event", receipt.source_intent_event_id),
+        )
+        for index, (ref_type, ref_value) in enumerate(refs):
+            _project_backlog_link_added(
+                conn,
+                {
+                    **record,
+                    "event_id": f"{record['event_id']}:{index}",
+                    "payload": {
+                        "item_id": receipt.target_item_id,
+                        "ref_type": ref_type,
+                        "ref_value": ref_value,
+                    },
+                },
+            )
+    except BacklogReferralV2Error as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _project_external_native_attribution(conn, record, config) -> None:
+    """Replay a closed binding using indexed conflict candidates, never inference."""
+    binding_id = record["entity_id"]
+    kind = record["kind"]
+    occurred = record.get("occurred_utc", "")
+    if (
+        record.get("thread_id") != binding_id
+        or not re.fullmatch(r"ev_[0-9A-HJKMNP-TV-Z]{26}", str(record.get("event_id", "")))
+        or not isinstance(occurred, str)
+        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", occurred)
+    ):
+        raise ValueError("EXTERNAL_NATIVE_ATTRIBUTION_ENVELOPE_INVALID")
+    try:
+        datetime.fromisoformat(occurred.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("EXTERNAL_NATIVE_ATTRIBUTION_ENVELOPE_INVALID") from exc
+    payload = validate_external_native_attribution_event(
+        kind, record["payload"], binding_id=binding_id,
+    )
+    if payload != record["payload"]:
+        raise ValueError("EXTERNAL_NATIVE_ATTRIBUTION_NONCANONICAL_PAYLOAD")
+    if payload["authority_evidence"]["kind"] == "authenticated_workbench":
+        if not has_persisted_direct_human_authority(
+            kind=kind, actor=record.get("actor", ""), payload=payload,
+        ):
+            raise ValueError("EXTERNAL_NATIVE_ATTRIBUTION_WORKBENCH_AUTHORITY_UNBOUND")
+    validate_external_native_attribution_actor_context(
+        conn, kind=kind, payload=payload, event_actor=record.get("actor", ""),
+        event_actor_instance_id=record.get("actor_instance_id"),
+    )
+    state = ExternalNativeAttributionProjection()
+    # Reconstruct only this binding's history; unrelated history cannot affect it.
+    for row in conn.execute(
+        "SELECT * FROM external_native_attribution_events WHERE binding_id=? ORDER BY event_seq",
+        (binding_id,),
+    ):
+        apply_external_native_attribution_event(
+            state, kind=row["kind"], binding_id=binding_id,
+            payload=json_loads(row["payload_json"], {}),
+            event_id=row["event_id"], event_seq=row["event_seq"],
+        )
+    operation = conn.execute(
+        "SELECT * FROM external_native_attribution_events WHERE operation_key=?",
+        (payload["operation_key"],),
+    ).fetchone()
+    if operation is not None:
+        # A retry returns the original receipt; a second canonical event is invalid.
+        raise ValueError("EXTERNAL_NATIVE_ATTRIBUTION_DUPLICATE_OPERATION_EVENT")
+    binding = payload.get("binding")
+    if binding is not None:
+        from agent_mesh.core.external_native_attribution import (
+            validate_external_native_attribution_references,
+        )
+        validate_external_native_attribution_references(
+            conn, binding, receiving_store_id=config.store_id,
+        )
+        native = binding["native_attribution"]
+        clauses = ["(a.thread_ref_digest=? AND a.turn_ref_digest=?)"]
+        args = [binding["store_id"], binding["provider_namespace"],
+                native["thread_ref_digest"], native["turn_ref_digest"]]
+        responses = native["response_ref_digests"]
+        if responses:
+            placeholders = ",".join("?" for _ in responses)
+            clauses.append(
+                "EXISTS (SELECT 1 FROM external_native_attribution_active_responses r "
+                "WHERE r.binding_id=a.binding_id AND r.response_ref_digest IN ("
+                + placeholders + "))"
+            )
+            args.extend(responses)
+        rows = conn.execute(
+            "SELECT a.record_json FROM external_native_attribution_active a "
+            "WHERE a.store_id=? AND a.provider_namespace=? AND ("
+            + " OR ".join(clauses) + ")", args,
+        )
+        for row in rows:
+            revision = ExternalNativeAttributionRevision(**json_loads(row["record_json"], {}))
+            state.active[revision.binding_id] = revision
+    revision = apply_external_native_attribution_event(
+        state, kind=kind, binding_id=binding_id, payload=payload,
+        event_id=record["event_id"], event_seq=record["event_seq"],
+    )
+    binding = revision.binding
+    if binding["store_id"] != config.store_id:
+        raise ValueError("EXTERNAL_NATIVE_ATTRIBUTION_STORE_MISMATCH")
+    conn.execute(
+        "INSERT INTO external_native_attribution_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (record["event_id"], record["event_seq"], binding_id, kind, binding["work_id"],
+         binding["contribution_id"], revision.revision_sha256, revision.state,
+         json_dumps(payload), record["actor"], record.get("actor_instance_id") or "",
+         record["occurred_utc"], payload["operation_key"]),
+    )
+    conn.execute("DELETE FROM external_native_attribution_active_responses WHERE binding_id=?", (binding_id,))
+    conn.execute("DELETE FROM external_native_attribution_active WHERE binding_id=?", (binding_id,))
+    if revision.state == "retired":
+        return
+    native = binding["native_attribution"]
+    conn.execute(
+        "INSERT INTO external_native_attribution_active VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (binding_id, binding["work_id"], binding["contribution_id"], binding["store_id"],
+         binding["provider_namespace"], native["thread_ref_digest"], native["turn_ref_digest"],
+         json_dumps(native["response_ref_digests"]), revision.revision_sha256,
+         binding["source_kind"], json_dumps(asdict(revision)), record["event_seq"]),
+    )
+    conn.executemany(
+        "INSERT INTO external_native_attribution_active_responses VALUES (?,?,?,?,?)",
+        [(binding["store_id"], binding["provider_namespace"], digest, binding_id,
+          revision.revision_sha256) for digest in native["response_ref_digests"]],
+    )
+
+
 def _project_dispatch_event(conn, record: dict[str, Any], config: AgentMeshConfig) -> None:
     """Project one dispatch-domain event, folding lifecycle state into dispatch_runs/dispatch_leases.
 
@@ -2594,11 +5812,21 @@ def _project_dispatch_event(conn, record: dict[str, Any], config: AgentMeshConfi
     kind = str(record["kind"])
     payload = record.get("payload", {}) or {}
     try:
-        validate_dispatch_payload(kind, payload)
-    except DispatchSchemaError as exc:
-        raise DispatchStopLine(exc.code, exc.detail) from exc
+        governing_fields = {str(key) for key in payload if str(key).startswith("governing_")}
+        if governing_fields or (
+            kind == "dispatch_policy_frozen" and payload.get("contract_version") == "dispatch.v2"
+        ):
+            validate_governing_delivery_payload(kind, payload)
+        else:
+            validate_dispatch_payload(kind, payload)
+    except (DispatchSchemaError, GoverningDeliveryError) as exc:
+        code = getattr(exc, "code", "GOVERNING_DELIVERY_INVALID")
+        detail = getattr(exc, "detail", str(exc))
+        raise DispatchStopLine(code, detail) from exc
     event_seq = int(record["event_seq"])
-    if kind == "dispatch_policy_frozen":
+    if kind == "mcp_dispatch_operation_admitted":
+        _project_mcp_dispatch_operation_admitted(conn, record, payload, event_seq, config)
+    elif kind == "dispatch_policy_frozen":
         _project_dispatch_policy_frozen(conn, record, payload, event_seq)
     elif kind == "review_assurance_recorded":
         _project_review_assurance_recorded(conn, record, payload, event_seq, config)
@@ -2622,6 +5850,42 @@ def _project_dispatch_event(conn, record: dict[str, Any], config: AgentMeshConfi
         _project_dispatch_run_terminated(conn, payload, event_seq)
     elif kind == "dispatch_retry_exhausted":
         _project_dispatch_retry_exhausted(conn, record, payload, event_seq)
+
+
+def _project_mcp_dispatch_operation_admitted(conn, record, payload, event_seq: int,
+                                             config: AgentMeshConfig) -> None:
+    """Accept only a uniquely attributed admission; this never authorizes launch."""
+    if (record.get("entity_id") != payload["parent_id"]
+            or record.get("thread_id") != payload["request_id"]
+            or not record.get("actor_instance_id")
+            or record["actor_instance_id"] != payload["actor_instance_id"]
+            or payload["store_id"] != config.store_id
+            or payload["project_key"] != config.project_key):
+        raise DispatchStopLine("MCP_DISPATCH_PARENT_IDENTITY_MISMATCH", "admission envelope")
+    request = conn.execute(
+        "SELECT 1 FROM messages WHERE id=? AND kind='request'", (payload["request_id"],)
+    ).fetchone()
+    if request is None:
+        raise DispatchStopLine("MCP_DISPATCH_PARENT_REQUEST_MISSING", "admission request")
+    if conn.execute("SELECT 1 FROM dispatch_policies WHERE policy_id=?",
+                    (payload["policy_id"],)).fetchone() is not None:
+        raise DispatchStopLine("MCP_DISPATCH_PARENT_POLICY_ALREADY_EXISTS", "admission policy")
+    if conn.execute("SELECT 1 FROM dispatch_runs WHERE run_id=?",
+                    (payload["run_id"],)).fetchone() is not None:
+        raise DispatchStopLine("MCP_DISPATCH_PARENT_RUN_ALREADY_EXISTS", "admission run")
+    try:
+        conn.execute(
+            "INSERT INTO mcp_dispatch_start_operations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (payload["parent_id"], payload["project_key"], payload["store_id"],
+             record["actor"], payload["actor_instance_id"], payload["authority_sha256"],
+             payload["operation_key"], payload["normalized_input_sha256"],
+             payload["request_id"], payload["expected_request_revision_sha256"],
+             payload["runtime_profile"], payload["expected_profile_sha256"],
+             payload["policy_id"], payload["run_id"], payload["grant_revision_sha256"],
+             record["event_id"], event_seq),
+        )
+    except sqlite3.IntegrityError:
+        raise DispatchStopLine("MCP_DISPATCH_PARENT_DUPLICATE", "admission uniqueness") from None
 
 
 def _require_known_request(conn, input_message_id: str, run_id: str) -> None:
@@ -2785,47 +6049,21 @@ def _project_review_assurance_recorded(
         reviewer_instance = str(reviewer.get("instance_id") or "")
         reviewer_context = str(reviewer.get("context_digest") or "")
         required_independence = str(expected_assurance.get("independence") or "")
-        missing_instance_authority = (
-            required_independence
-            in {
-                "distinct_instance",
-                "distinct_instance_and_context",
-            }
-            and not author_instance
+        independence = classify_review_independence(
+            required_independence=required_independence,
+            author_instance=author_instance,
+            author_context=author_context,
+            reviewer_instance=reviewer_instance,
+            reviewer_context=reviewer_context,
         )
-        missing_context_authority = (
-            required_independence
-            in {
-                "distinct_context",
-                "distinct_instance_and_context",
-            }
-            and not author_context
-        )
-        distinct_instance = (
-            bool(author_instance)
-            and bool(reviewer_instance)
-            and reviewer_instance != author_instance
-        )
-        distinct_context = bool(author_context) and reviewer_context != author_context
-        actual_independence = (
-            "external_unverified"
-            if missing_instance_authority or missing_context_authority
-            else (
-                "distinct_instance_and_context"
-                if distinct_instance and distinct_context
-                else "distinct_instance"
-                if distinct_instance
-                else "distinct_context"
-                if distinct_context
-                else "same_context"
-            )
-        )
-        if str(reviewer.get("independence_class") or "") != actual_independence:
+        if str(reviewer.get("independence_class") or "") != independence.independence_class:
             raise DispatchStopLine("REVIEW_ASSURANCE_INDEPENDENCE_CLASS_MISMATCH", assurance_id)
         independence_ok = {
-            "distinct_instance": distinct_instance,
-            "distinct_context": distinct_context,
-            "distinct_instance_and_context": distinct_instance and distinct_context,
+            "distinct_instance": independence.distinct_instance,
+            "distinct_context": independence.distinct_context,
+            "distinct_instance_and_context": (
+                independence.distinct_instance and independence.distinct_context
+            ),
         }.get(required_independence, False)
         if not independence_ok and str(expected_assurance.get("enforcement") or "") == "blocking":
             raise DispatchStopLine("REVIEW_ASSURANCE_INDEPENDENCE_MISMATCH", assurance_id)
@@ -2870,6 +6108,8 @@ def _project_review_assurance_recorded(
                 str(item.get("location") or "") for item in payload["artifact_refs"]
             ],
         }
+        if payload.get("inline_findings"):
+            expected_envelope["inline_findings"] = payload["inline_findings"]
         if supersedes_assurance_id:
             superseded = conn.execute(
                 "SELECT * FROM review_assurances WHERE assurance_id=?",
@@ -2909,6 +6149,29 @@ def _project_review_assurance_recorded(
             expected_envelope["replaces_response_id"] = replaced_response_id
         if envelope != expected_envelope:
             raise DispatchStopLine("REVIEW_ASSURANCE_RESPONSE_ENVELOPE_MISMATCH", assurance_id)
+        artifact_contract = json_loads(policy["artifact_contract_json"], {})
+        inline_findings = payload.get("inline_findings", [])
+        if inline_findings:
+            inline_counts = {"fatal": 0, "material": 0, "minor": 0}
+            for finding in inline_findings:
+                inline_counts[str(finding["severity"])] += 1
+            if inline_counts != payload["finding_counts"]:
+                raise DispatchStopLine(
+                    "REVIEW_ASSURANCE_INLINE_FINDING_COUNTS_MISMATCH", assurance_id
+                )
+        if isinstance(artifact_contract, dict) and not bool(
+            artifact_contract.get("creation_allowed")
+        ):
+            if payload["artifact_refs"]:
+                raise DispatchStopLine("REVIEW_ASSURANCE_ARTIFACT_CREATION_FORBIDDEN", assurance_id)
+            finding_counts = payload["finding_counts"]
+            finding_total = (
+                int(finding_counts["fatal"])
+                + int(finding_counts["material"])
+                + int(finding_counts["minor"])
+            )
+            if finding_total and not inline_findings:
+                raise DispatchStopLine("REVIEW_ASSURANCE_FINDINGS_MISSING", assurance_id)
         instance = conn.execute(
             "SELECT external_session_ref_digest, launch_attempt_digest "
             "FROM agent_instances WHERE id=?",
@@ -3493,12 +6756,19 @@ def _project_dispatch_run_started(conn, payload, event_seq: int) -> None:
 def _project_dispatch_run_terminal(conn, kind: str, payload, event_seq: int) -> None:
     run_id = str(payload["run_id"])
     row = conn.execute(
-        "SELECT started_utc, input_message_id, policy_id FROM dispatch_runs WHERE run_id=?",
+        "SELECT status, started_utc, input_message_id, policy_id FROM dispatch_runs WHERE run_id=?",
         (run_id,),
     ).fetchone()
     started = row is not None and row["started_utc"] is not None
     open_lease = _open_lease_for_run(conn, run_id) is not None
-    if not (started and open_lease):
+    failed_before_start = (
+        kind == "dispatch_run_failed"
+        and row is not None
+        and str(row["status"]) == "planned"
+        and not started
+        and not open_lease
+    )
+    if not failed_before_start and not (started and open_lease):
         raise DispatchStopLine(
             DISPATCH_RUN_TERMINAL_WITHOUT_STARTED_OR_LEASE,
             f"{run_id} started={started} open_lease={open_lease}",
@@ -3563,7 +6833,8 @@ def _project_dispatch_run_terminal(conn, kind: str, payload, event_seq: int) -> 
             """
             UPDATE dispatch_runs SET status='completed', output_message_id=?, input_tokens=?,
               cache_read_input_tokens=?, cache_creation_input_tokens=?, total_input_tokens=?,
-              completed_utc=?, terminal_code='completed_with_bound_response', event_seq=?
+              completed_utc=?, native_attribution_json=?,
+              terminal_code='completed_with_bound_response', event_seq=?
               WHERE run_id=?
             """,
             (
@@ -3573,6 +6844,11 @@ def _project_dispatch_run_terminal(conn, kind: str, payload, event_seq: int) -> 
                 payload.get("cache_creation_input_tokens"),
                 payload.get("total_input_tokens"),
                 payload.get("completed_utc"),
+                (
+                    json_dumps(payload["native_attribution"])
+                    if payload.get("native_attribution") is not None
+                    else None
+                ),
                 event_seq,
                 run_id,
             ),
@@ -3580,11 +6856,16 @@ def _project_dispatch_run_terminal(conn, kind: str, payload, event_seq: int) -> 
     else:  # dispatch_run_failed
         conn.execute(
             "UPDATE dispatch_runs SET status='failed', error_class=?, failed_utc=?, "
-            "terminal_code=?, event_seq=? "
+            "native_attribution_json=?, terminal_code=?, event_seq=? "
             "WHERE run_id=?",
             (
                 payload.get("error_class"),
                 payload.get("failed_utc"),
+                (
+                    json_dumps(payload["native_attribution"])
+                    if payload.get("native_attribution") is not None
+                    else None
+                ),
                 payload.get("error_class"),
                 event_seq,
                 run_id,
@@ -3697,6 +6978,16 @@ def _project_decision_event(
         occurred_utc=str(record["occurred_utc"]),
         payload=payload,
     )
+    if kind == DECISION_INVARIANT_ACTIVATION_EVENT:
+        activation: dict[str, Any] = normalize_invariant_activation_payload(payload)
+        activation["event_id"] = str(record["event_id"])
+        activation["event_seq"] = int(record["event_seq"])
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (DECISION_INVARIANT_ACTIVATION_META_KEY, json_dumps(activation)),
+        )
+        return
     if kind == "decision_proposed":
         _project_decision_proposed(conn, record)
         return
@@ -3739,6 +7030,7 @@ def _project_decision_event(
                 dec_ulid,
             ),
         )
+        _resolve_matching_approval_actions(conn, record, dec_ulid, config)
     elif kind == "decision_revisited":
         _append_decision_log(conn, dec_ulid, record)
         new_id = payload.get("new_decision_id")
@@ -3783,8 +7075,14 @@ def _project_decision_event(
     elif kind == "decision_drift_detected":
         conn.execute(
             "UPDATE decision_verifications SET last_verified_utc=?, last_outcome='fail', "
-            "last_event_id=? WHERE dec_ulid=? AND command=?",
-            (record["occurred_utc"], record["event_id"], dec_ulid, payload.get("command")),
+            "last_event_id=?, last_binding_json=? WHERE dec_ulid=? AND command=?",
+            (
+                record["occurred_utc"],
+                record["event_id"],
+                json_dumps(payload.get("binding")) if payload.get("binding") else None,
+                dec_ulid,
+                payload.get("command"),
+            ),
         )
         conn.execute(
             "UPDATE decisions SET last_verified_utc=?, event_seq=? WHERE dec_ulid=?",
@@ -3797,11 +7095,12 @@ def _project_decision_event(
             raise ValueError(f"invalid decision verification outcome: {outcome}")
         conn.execute(
             "UPDATE decision_verifications SET last_verified_utc=?, last_outcome=?, "
-            "last_event_id=? WHERE dec_ulid=? AND command=?",
+            "last_event_id=?, last_binding_json=? WHERE dec_ulid=? AND command=?",
             (
                 record["occurred_utc"],
                 outcome,
                 record["event_id"],
+                json_dumps(payload.get("binding")) if payload.get("binding") else None,
                 dec_ulid,
                 payload.get("command"),
             ),
@@ -3876,6 +7175,7 @@ def _project_decision_proposed(conn, record: dict[str, Any]) -> None:
         )
     else:
         review_policy = raw_review_policy
+    proposal_author_provenance = _decision_revision_author_provenance(conn, record)
     meta = {
         "context": payload.get("context", ""),
         "decision": payload.get("decision", ""),
@@ -3885,8 +7185,24 @@ def _project_decision_proposed(conn, record: dict[str, Any]) -> None:
         "review_policy": review_policy,
         "exemptions": payload.get("exemptions", []),
         "generated_artifact_paths": payload.get("generated_artifact_paths", []),
-        "author_provenance": _decision_revision_author_provenance(conn, record),
+        "proposal_author_provenance": proposal_author_provenance,
+        "author_provenance": proposal_author_provenance,
     }
+    if "import_batch_id" in payload:
+        try:
+            meta["import_batch_id"] = normalize_import_batch_id(payload.get("import_batch_id"))
+        except DecisionImportTriageError:
+            # Historical importers could carry arbitrary provenance labels before
+            # this field became canonical. Keep that evidence replayable without
+            # admitting it to the bounded imported-decision workflow.
+            meta["legacy_import_batch_id"] = str(payload.get("import_batch_id") or "")
+    invariants = (
+        normalize_decision_invariants(payload.get("invariants", []))
+        if contract_version >= 6
+        else []
+    )
+    if invariants:
+        meta["invariants"] = invariants
     if isinstance(payload.get("legacy_markdown_body"), str):
         meta["legacy_markdown_body"] = payload["legacy_markdown_body"]
         meta["legacy_body_source"] = str(payload.get("legacy_body_source") or "")
@@ -3944,15 +7260,20 @@ def _project_decision_proposed(conn, record: dict[str, Any]) -> None:
         if isinstance(item, dict):
             conn.execute(
                 "INSERT OR IGNORE INTO decision_verifications("
-                "dec_ulid, command, execution_mode, argv_json, expected_signal, "
+                "dec_ulid, command, execution_mode, argv_json, definition_json, expected_signal, "
                 "runtime_cost, drift_risk, "
                 "last_verified_utc, last_outcome, last_event_id"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
                 (
                     dec_ulid,
                     str(item.get("command", "")),
                     str(item.get("execution_mode") or "legacy_shell"),
                     json_dumps(item.get("argv")) if item.get("argv") else None,
+                    (
+                        json_dumps(safe_verification_definition_material(item))
+                        if item.get("schema") == "agent-mesh.decision-verification.v1"
+                        else None
+                    ),
                     str(item.get("expected_signal", "")),
                     item.get("runtime_cost"),
                     item.get("drift_risk"),
@@ -3987,10 +7308,33 @@ def _project_decision_proposed(conn, record: dict[str, Any]) -> None:
                 ") VALUES (?, ?, ?)",
                 (dec_ulid, kind, value),
             )
+    contract_documents = (
+        normalize_decision_contract_documents(payload.get("contract_documents", []))
+        if contract_version == 8
+        else []
+    )
+    for ordinal, binding in enumerate(contract_documents):
+        path, _separator, digest = binding.rpartition("@sha256:")
+        conn.execute(
+            "INSERT INTO decision_contract_documents(dec_ulid, ordinal, path, sha256, binding) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (dec_ulid, ordinal, path, digest, binding),
+        )
     for tag in payload.get("tags", []):
         conn.execute(
             "INSERT OR IGNORE INTO decision_tags(dec_ulid, tag) VALUES (?, ?)",
             (dec_ulid, str(tag)),
+        )
+    for ordinal, invariant in enumerate(invariants):
+        conn.execute(
+            "INSERT INTO decision_invariants(dec_ulid, invariant_id, ordinal, invariant_json) "
+            "VALUES (?, ?, ?, ?)",
+            (dec_ulid, invariant["invariant_id"], ordinal, json_dumps(invariant)),
+        )
+        conn.execute(
+            "INSERT INTO decision_invariant_identities(dec_ulid, invariant_id, first_event_id) "
+            "VALUES (?, ?, ?)",
+            (dec_ulid, invariant["invariant_id"], record["event_id"]),
         )
 
 
@@ -4134,15 +7478,20 @@ def _project_decision_metadata_updated(conn, record: dict[str, Any], dec_ulid: s
                 continue
             conn.execute(
                 "INSERT OR IGNORE INTO decision_verifications("
-                "dec_ulid, command, execution_mode, argv_json, expected_signal, "
+                "dec_ulid, command, execution_mode, argv_json, definition_json, expected_signal, "
                 "runtime_cost, drift_risk, "
                 "last_verified_utc, last_outcome, last_event_id"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
                 (
                     dec_ulid,
                     str(item.get("command", "")),
                     str(item.get("execution_mode") or "legacy_shell"),
                     json_dumps(item.get("argv")) if item.get("argv") else None,
+                    (
+                        json_dumps(safe_verification_definition_material(item))
+                        if item.get("schema") == "agent-mesh.decision-verification.v1"
+                        else None
+                    ),
                     str(item.get("expected_signal", "")),
                     item.get("runtime_cost"),
                     item.get("drift_risk"),
@@ -4199,6 +7548,46 @@ def _project_decision_metadata_updated(conn, record: dict[str, Any], dec_ulid: s
                 (dec_ulid, str(tag)),
             )
         collections_changed = True
+    if "invariants" in fields:
+        raw_values = _decision_changed_value(fields["invariants"])
+        values = normalize_decision_invariants(raw_values if isinstance(raw_values, list) else [])
+        conn.execute("DELETE FROM decision_invariants WHERE dec_ulid=?", (dec_ulid,))
+        for ordinal, invariant in enumerate(values):
+            conn.execute(
+                "INSERT INTO decision_invariants(dec_ulid, invariant_id, ordinal, invariant_json) "
+                "VALUES (?, ?, ?, ?)",
+                (dec_ulid, invariant["invariant_id"], ordinal, json_dumps(invariant)),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO decision_invariant_identities("
+                "dec_ulid, invariant_id, first_event_id) VALUES (?, ?, ?)",
+                (dec_ulid, invariant["invariant_id"], record["event_id"]),
+            )
+        row = conn.execute(
+            "SELECT meta_json FROM decisions WHERE dec_ulid=?", (dec_ulid,)
+        ).fetchone()
+        meta = json_loads(row["meta_json"] if row else None, {})
+        if not isinstance(meta, dict):
+            meta = {}
+        meta["invariants"] = values
+        conn.execute(
+            "UPDATE decisions SET meta_json=?, event_seq=? WHERE dec_ulid=?",
+            (json_dumps(meta), record["event_seq"], dec_ulid),
+        )
+        collections_changed = True
+    if "contract_documents" in fields:
+        values = normalize_decision_contract_documents(
+            _decision_changed_value(fields["contract_documents"])
+        )
+        conn.execute("DELETE FROM decision_contract_documents WHERE dec_ulid=?", (dec_ulid,))
+        for ordinal, binding in enumerate(values):
+            path, _separator, digest = binding.rpartition("@sha256:")
+            conn.execute(
+                "INSERT INTO decision_contract_documents(dec_ulid, ordinal, path, sha256, binding) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (dec_ulid, ordinal, path, digest, binding),
+            )
+        collections_changed = True
     if collections_changed:
         conn.execute(
             "UPDATE decisions SET event_seq=? WHERE dec_ulid=?",
@@ -4241,6 +7630,7 @@ def _project_decision_metadata_updated(conn, record: dict[str, Any], dec_ulid: s
         "assumptions",
         "evidence",
         "review_policy",
+        "contract_documents",
     }
     if revision_fields.intersection(fields):
         row = conn.execute(
@@ -4365,6 +7755,7 @@ def _append_decision_log(conn, dec_ulid: str, record: dict[str, Any]) -> None:
     log.append(
         {
             "event_id": record["event_id"],
+            "event_seq": int(record["event_seq"]),
             "kind": record["kind"],
             "occurred_utc": record["occurred_utc"],
             "payload": record["payload"],
@@ -4378,36 +7769,32 @@ def _append_decision_log(conn, dec_ulid: str, record: dict[str, Any]) -> None:
 
 
 def _decision_quorum_reached(meta: dict[str, Any], current_record: dict[str, Any]) -> bool:
-    try:
-        review_policy = normalize_decision_review_policy(
-            meta.get("review_policy", {}), allow_extensions=True
-        )
-    except ValueError:
-        return False
-    required = review_policy.get("required_reviewers", [])
-    if not required:
-        return True
-    quorum = int(review_policy["approval_quorum"])
+    """Use the shared review-window projection for canonical quorum checks."""
+
     current_payload = current_record.get("payload", {})
     current_revision_sha = (
         str(current_payload.get("approved_revision_sha") or "")
         if isinstance(current_payload, dict)
         else ""
     )
-    accepted_by: set[str] = set()
-    for item in decision_current_revision_events(meta):
-        if item.get("kind") != "decision_accepted":
-            continue
-        payload = item.get("payload", {})
-        if not isinstance(payload, dict):
-            continue
-        if current_revision_sha and payload.get("approved_revision_sha") != current_revision_sha:
-            continue
-        accepted_by.add(str(payload.get("accepted_by") or item.get("actor", "")))
-    accepted_by.add(
-        str(current_record.get("payload", {}).get("accepted_by", current_record.get("actor", "")))
+    review_meta = dict(meta)
+    event_log = meta.get("event_log", [])
+    review_events = list(event_log) if isinstance(event_log, list) else []
+    review_events.append(
+        {
+            "event_id": current_record.get("event_id"),
+            "kind": current_record.get("kind"),
+            "occurred_utc": current_record.get("occurred_utc"),
+            "actor": current_record.get("actor"),
+            "payload": current_payload,
+        }
     )
-    return len(accepted_by.intersection({str(item) for item in required})) >= quorum
+    review_meta["event_log"] = review_events
+    try:
+        progress = decision_review_progress(review_meta, current_revision_sha)
+    except ValueError:
+        return False
+    return bool(progress["quorum_reached"])
 
 
 def parent_human_id(human_id: str) -> str | None:

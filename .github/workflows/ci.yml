@@ -31,3 +31,13 @@ jobs:
           python -m ruff check src tests/public
       - name: Run public tests
         run: python -m pytest -q
+      - name: Verify human authorship and discovered CLI protocols outside the checkout
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/mesh-wheel" .
+          python -m pip install --no-deps --force-reinstall "$RUNNER_TEMP"/mesh-wheel/*.whl
+          cp tests/public/test_public_contract.py "$RUNNER_TEMP/test_mesh_wheel_contract.py"
+          cp tests/public/test_installed_checkpoint_cli.py "$RUNNER_TEMP/test_installed_checkpoint_cli.py"
+          cd "$RUNNER_TEMP"
+          python -I -c 'import os; from pathlib import Path; import agent_mesh; assert not Path(agent_mesh.__file__).resolve().is_relative_to(Path(os.environ["GITHUB_WORKSPACE"]).resolve()), agent_mesh.__file__'
+          AGENT_MESH_CONFIG_HOME="$RUNNER_TEMP/mesh-wheel-registry" python -I -m pytest -q -p no:cacheprovider -c /dev/null test_mesh_wheel_contract.py -k human_action_configuration_replays_as_human_with_active_instance
+          AGENT_MESH_TEST_INSTALLED_CLI=1 python -I -m pytest -q -p no:cacheprovider -c /dev/null test_installed_checkpoint_cli.py

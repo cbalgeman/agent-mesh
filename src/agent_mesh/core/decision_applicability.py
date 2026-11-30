@@ -14,6 +14,7 @@ from agent_mesh.core.decision_glob import (
     DecisionGlobError,
     compile_meshglob,
 )
+from agent_mesh.core.decision_schema import VERIFICATION_EXECUTION_MODE_SAFE_ARGV_V1
 from agent_mesh.store.sqlite import json_loads
 
 
@@ -195,6 +196,24 @@ def _verification_commands(
     return commands
 
 
+def _has_executable_verification(
+    conn: sqlite3.Connection,
+    dec_ulid: str,
+    *,
+    budget: _ApplicabilityBudget | None = None,
+) -> bool:
+    if budget is not None:
+        budget.consume_operation()
+    return (
+        conn.execute(
+            "SELECT 1 FROM decision_verifications "
+            "WHERE dec_ulid=? AND execution_mode=? LIMIT 1",
+            (dec_ulid, VERIFICATION_EXECUTION_MODE_SAFE_ARGV_V1),
+        ).fetchone()
+        is not None
+    )
+
+
 def evaluate_decision_applicability(
     conn: sqlite3.Connection,
     paths: Iterable[str],
@@ -306,6 +325,15 @@ def evaluate_decision_applicability(
             "applicability_scope": scope,
             "configured_enforcement": configured,
             "effective_enforcement": effective,
+            "disposition": (
+                "requires_check"
+                if status != "proposed"
+                and not invalid_context
+                and _has_executable_verification(
+                    conn, str(row["dec_ulid"]), budget=budget
+                )
+                else "advisory"
+            ),
             "evaluation_status": "not_run",
             "would_block": None,
             "body_sha": str(row["body_sha"]),

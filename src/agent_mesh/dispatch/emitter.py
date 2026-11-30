@@ -25,6 +25,8 @@ import json
 from agent_mesh.core.chain import ChainAnchor, ChainResult, capture_anchor, verify_chain
 from agent_mesh.core.dispatch_schema import validate_dispatch_payload
 from agent_mesh.core.agent_instances import resolve_authoring_actor
+from agent_mesh.core import native_attribution as native_attribution_module
+from agent_mesh.core.native_attribution import NativeAttributionError
 from agent_mesh.core.events import (
     AppendResult,
     Event,
@@ -385,6 +387,7 @@ def emit_run_completed(
     cache_read_input_tokens: int | None = None,
     cache_creation_input_tokens: int | None = None,
     total_input_tokens: int | None = None,
+    native_attribution: dict | None = None,
     actor: str = "dispatcher",
     lock_acquired: bool = False,
 ) -> AppendResult:
@@ -397,6 +400,13 @@ def emit_run_completed(
         "total_input_tokens": total_input_tokens,
         "completed_utc": completed_utc,
     }
+    if (
+        native_attribution is not None
+        and not native_attribution_module.NATIVE_ATTRIBUTION_WRITER_ENABLED
+    ):
+        raise NativeAttributionError("NATIVE_ATTRIBUTION_WRITER_DISABLED")
+    if native_attribution is not None:
+        payload["native_attribution"] = native_attribution
     return _append(
         events_path,
         "dispatch_run_completed",
@@ -419,12 +429,20 @@ def emit_run_failed(
     lock_acquired: bool = False,
     response_candidate_status: str | None = None,
     response_candidate_reason: str | None = None,
+    native_attribution: dict | None = None,
 ) -> AppendResult:
     payload = {"run_id": run_id, "error_class": error_class, "failed_utc": failed_utc}
     if response_candidate_status is not None:
         payload["response_candidate_status"] = response_candidate_status
     if response_candidate_reason is not None:
         payload["response_candidate_reason"] = response_candidate_reason
+    if (
+        native_attribution is not None
+        and not native_attribution_module.NATIVE_ATTRIBUTION_WRITER_ENABLED
+    ):
+        raise NativeAttributionError("NATIVE_ATTRIBUTION_WRITER_DISABLED")
+    if native_attribution is not None:
+        payload["native_attribution"] = native_attribution
     return _append(
         events_path,
         "dispatch_run_failed",

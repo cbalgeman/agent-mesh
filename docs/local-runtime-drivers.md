@@ -125,9 +125,31 @@ prompt and returns one bounded JSON object:
 ```
 
 Agent Mesh, not the local driver, compares these observations with the profile.
+For a legacy exact profile, `configured_version` is the required executable
+version. For `version_policy = "contract"`, it is the optional minimum version
+or an empty string. The driver always reports the installed version; the host
+applies the floor and emergency denylist, then relies on the remaining contract
+proofs rather than a package-owned release allowlist. The observed version is
+bound into the dispatch capability receipt and launch request.
 Missing, duplicate, unknown, malformed, oversized, timed-out, or nonzero
 responses fail every mandatory driver proof. Provider-controlled stderr and
 exception messages do not become preflight diagnostics.
+
+A driver that exits nonzero may place this additive, closed diagnostic object on
+stdout instead of a probe response:
+
+```json
+{"schema":"agent-mesh.runtime-driver-error.v1","stage":"authentication_billing","code":"authentication_required"}
+```
+
+It contains exactly `schema`, `stage`, and `code`; there is no free-text field.
+Probe stages and codes are limited to `version`, `model`, `capabilities`, and
+`permission_mode` with `unavailable` or `unsupported`, plus
+`authentication_billing` with `unavailable`, `authentication_required`, or
+`unsupported`. The host reports the named proof as `FAIL` and the other
+mandatory proofs as `UNVERIFIED`; every proof remains failed for gating. An
+invalid or absent diagnostic retains the generic failure behavior. Exit-zero
+V1 success responses are unchanged.
 
 ## Launch operation
 
@@ -148,6 +170,13 @@ canonical response when the caller selects `--post-response`; local code can ech
 the prompt or include a raw provider reference there. The project must review the
 driver not to persist or emit those values. The generic host cannot enforce that
 provider-specific content rule.
+
+A nonzero launch may use the same closed error schema with stage `launch` and
+one of `authentication_drift`, `provider_rejection`,
+`output_policy_rejection`, `runtime_configuration`, or `unknown_failure`.
+Agent Mesh maps only that allowlisted code to the existing canonical run failure
+class and then discards the envelope and both process streams. Unknown or
+malformed output retains the generic `AgentFailed` classification.
 
 ## Authoring workflow
 
@@ -173,7 +202,7 @@ agent-q drivers check --target claude
 That command performs the same no-model-prompt preflight used by live dispatch.
 Agent Mesh itself appends no event during the check, but it executes the selected
 project-local code, which can mutate project files. A successful check means the
-pinned executable reported observations matching the profile; it is not an
+selected executable reported observations satisfying the profile; it is not an
 independent certification, official support, or a billed-turn test. Normal
 `agent-q dispatches once --live ...` remains the explicit managed launch surface.
 

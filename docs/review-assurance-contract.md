@@ -23,6 +23,23 @@ Agent Mesh also rejects `assume-unchanged`, `skip-worktree`, and intent-to-add
 index entries because those states can hide content from an ordinary Git change
 enumeration.
 
+The change-subject entry, per-file byte, aggregate-byte, and deadline limits
+bound deterministic resource use; they are not repository-size policy and do
+not strengthen the snapshot-equality proof. Decision-detail freshness applies
+the governing decision scope before those limits: path scope selects current,
+old, or new paths and subtracts exemptions and generated artifacts, while
+repository, manual, absent, and unrecognized scope use the whole worktree minus
+those exclusions. Each assurance-resolution failure retains a stable code,
+code-specific human remediation, and relevant structured values such as path,
+observed value, and limit. An unmapped code is a conformance defect rather than
+permission to report a generic read failure.
+
+Decision-detail freshness is advisory at the human approval boundary. Failure
+to resolve repository evidence never vetoes acceptance of the exact decision
+revision. Subject unavailability continues to fail closed wherever a separate
+in-force verification or review-assurance gate requires a current subject; the
+gate that gives the evidence contractual meaning owns that refusal.
+
 ## What an assurance records
 
 A canonical assurance binds:
@@ -33,7 +50,7 @@ A canonical assurance binds:
 - reviewer participant, instance, context, role, and independence class;
 - `GO`, `PASS`, or another explicit disposition;
 - bounded fatal, material, and minor finding counts;
-- typed references to detailed artifacts;
+- either bounded complete inline findings or typed references to detailed artifacts;
 - management provenance, recording time, and expiry.
 
 Only `GO` and `PASS` are passing dispositions. Configured independence and
@@ -89,10 +106,11 @@ the transition remains allowed only because the policy is advisory.
 
 ## Detailed review files
 
-REQ/RES should carry coordination and the concise material outcome. Store a
-detailed review, specification, or report in a project-owned Markdown or other
-authorized file. The reviewer lists its repository-relative path in the closed
-envelope inside the dispatcher-bound RES:
+REQ/RES should carry coordination and the material outcome. A review profile
+that may write can store a detailed review, specification, or report in a
+project-owned Markdown or other authorized file. The reviewer lists its
+repository-relative path in the closed envelope inside the dispatcher-bound
+RES:
 
 ```text
 AGENT_MESH_REVIEW_V1_BEGIN
@@ -114,6 +132,37 @@ roots and stores a typed content commitment. It does not ingest the detailed
 document into a RES, make the file public, or grant another runtime access.
 URI references remain non-authoritative in this release because resolution
 never performs network fetching.
+
+A read-only review profile receives a disabled artifact contract instead. It
+must keep `artifact_paths` empty and return every finding in the same bounded
+envelope under `inline_findings`. Each finding carries severity, title, attack,
+why the issue lands, concrete corrective wording, and the weakness that remains
+until corrected. Counts must match the returned findings exactly. A non-passing
+review that supplies neither a permitted artifact nor complete inline findings
+is rejected before assurance is recorded. This lets the first model call carry
+the complete actionable review; users and agents can retrieve it without a
+second model call:
+
+```bash
+agent-q body --id RES-...
+```
+
+The inline envelope is capped at 16 findings and 16 KiB. Larger reviews need a
+write-capable profile and an authorized project artifact.
+
+## Follow-up reviews
+
+A managed review follow-up inherits the prior policy's exact decision,
+artifact, or Git change-set subject. Agent Mesh resolves that subject again
+before creating the follow-up REQ. If the decision revision, artifact content,
+or change set has changed, the continuation fails closed and the operator must
+start a new review against an explicit current subject. Supplying both
+`--continue-response` and a new subject is rejected rather than silently
+choosing one.
+
+This preserves the original review thread and provider session when they are
+still relevant while preventing a convenient continuation from reviewing a
+different object under the old subject identity.
 
 ## Freshness and gate evaluation
 

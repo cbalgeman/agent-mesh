@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from agent_mesh.config import AgentMeshConfig
+from agent_mesh.core.contract_documents import (
+    ContractReadSession,
+    UnsupportedContractDocuments,
+    contract_document_context,
+)
 from agent_mesh.core.decision_applicability import (
     DecisionApplicabilityBudgetExceeded,
     evaluate_decision_applicability,
@@ -16,6 +21,7 @@ from agent_mesh.core.git_changes import GitChange, GitChangeSet
 from agent_mesh.store.read_model import ReadModelSnapshot
 
 DECISION_CONTEXT_SCHEMA = "agent-mesh.decision-context.v1"
+DECISION_CONTRACT_CONTEXT_SCHEMA = "agent-mesh.decision-context.v2"
 MAX_DECISION_CONTEXT_JSON_BYTES = 256 * 1024
 MAX_DECISION_CONTEXT_OPERATIONS = 250_000
 MAX_DECISION_CONTEXT_RESULT_ITEMS = 20_000
@@ -54,6 +60,8 @@ def build_decision_context(
     include_proposed: bool = False,
     include_diagnostics: bool = False,
     change_set: GitChangeSet | None = None,
+    contract_documents_v1: bool = False,
+    read_session: ContractReadSession | None = None,
 ) -> dict[str, Any]:
     """Build one complete envelope from a verified read model and optional Git change set."""
 
@@ -92,8 +100,26 @@ def build_decision_context(
                 paths=selected_paths,
                 diagnostic=str(exc),
             )
-    return {
-        "schema": DECISION_CONTEXT_SCHEMA,
+    selected_rows = []
+    for decision in decisions:
+        row = snapshot.conn.execute(
+            "SELECT * FROM decisions WHERE human_id=?", (decision["id"],)
+        ).fetchone()
+        if row is not None:
+            selected_rows.append(row)
+    try:
+        contracts = contract_document_context(
+            snapshot.conn, selected_rows, project_root=config.project_root,
+            supported=contract_documents_v1, store_id=config.store_id,
+            read_session=read_session,
+        )
+    except UnsupportedContractDocuments as exc:
+        return _incomplete_decision_context(
+            repository=_repository_fields(config, snapshot), request=request,
+            paths=selected_paths, diagnostic=str(exc),
+        )
+    result = {
+        "schema": DECISION_CONTRACT_CONTEXT_SCHEMA if contract_documents_v1 else DECISION_CONTEXT_SCHEMA,
         "privacy_class": "project_private",
         "context_status": "complete",
         "complete": True,
@@ -102,6 +128,17 @@ def build_decision_context(
         "decisions": decisions,
         "diagnostics": list(snapshot.warnings),
     }
+    if contract_documents_v1:
+        result["contract_documents"] = contracts
+        for decision in decisions:
+            decision["contract_documents"] = [
+                entry for entry in contracts["documents"] if entry["decision_id"] == decision["id"]
+            ]
+        if not contracts["complete"]:
+            result["complete"] = False
+            result["context_status"] = "incomplete"
+            result["diagnostics"].append("contract documents could not be completely verified")
+    return result
 
 
 def render_bounded_decision_context_json(

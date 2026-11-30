@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sqlite3
 from typing import Any
 
+from agent_mesh.core.contract_documents import (
+    ContractReadSession,
+    UnsupportedContractDocuments,
+    contract_document_context,
+    resolve_packet_decisions,
+)
 from agent_mesh.store.sqlite import body_from_message_row, json_loads
 
 
@@ -17,9 +24,27 @@ def build_message_packet(
     max_thread_body_chars: int = 2_000,
     max_thread_messages: int = 12,
     warn_tokens: int = 12_000,
+    project_root: Path | None = None,
+    contract_documents_v1: bool = False,
+    store_id: str = "",
+    read_session: ContractReadSession | None = None,
 ) -> dict[str, Any]:
     """Build a bounded, thread-scoped packet for automated grounding."""
     refs = _message_refs(conn, row["id"])
+    decision_rows, unresolved, omitted = resolve_packet_decisions(conn, refs)
+    contracts = contract_document_context(
+        conn, decision_rows, project_root=project_root, supported=contract_documents_v1,
+        store_id=store_id, read_session=read_session,
+    )
+    if unresolved or omitted:
+        contracts["complete"] = False
+        if not contract_documents_v1:
+            raise UnsupportedContractDocuments(
+                "packet decision references cannot be completely resolved; "
+                "use --contract-documents-v1 to inspect incomplete context"
+            )
+    contracts["unresolved_references"] = unresolved
+    contracts["omitted_references"] = omitted
     body, body_truncated = _bounded_text(body_from_message_row(row), max_body_chars)
     thread_rows = conn.execute(
         "SELECT * FROM messages WHERE thread_id=? ORDER BY created_utc ASC, event_seq ASC",
@@ -108,6 +133,13 @@ def build_message_packet(
             ],
         },
     }
+    if contract_documents_v1:
+        packet["packet_version"] = 2
+        packet["schema"] = "agent-mesh.message-packet.v2"
+        packet["privacy_class"] = "project_private"
+        packet["contract_documents"] = contracts
+        packet["complete"] = contracts["complete"]
+        packet["context_status"] = "complete" if contracts["complete"] else "incomplete"
     payload = json.dumps(packet, sort_keys=True)
     packet["size"] = {
         "chars": len(payload),

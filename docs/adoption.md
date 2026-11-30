@@ -1,5 +1,57 @@
 # Agent Adoption Instructions
 
+## Moving from v0.4.2 to v0.5.0
+
+Imagine an agent stops on Friday because a release needs your decision. On
+Monday you open **Needs You**, read the question and its evidence, and answer.
+When an agent resumes, it can read the saved handoff, check your answer, and
+continue from the last verified step. Saving your answer and starting another
+agent run are separate steps. Check **Work → Monitor** or the linked result
+to see what actually happened.
+
+| In your workflow | What changes |
+|---|---|
+| Finding your next decision | Enable direct asks for your chosen recipients. Start in **Needs You** and switch to **Registered projects** for a wider view. Attention orders human requests separately from backlog priority. A curator can help organize the queue. You still make the decision. |
+| Changing chats or agents | The updated project instructions ask agents to keep their owned backlog item current, save a short handoff at a meaningful stopping point, and read it when starting fresh or recovering context. If linked evidence changed, the next agent checks it before proceeding. You can inspect the same checkpoint under **More → Handoffs**. |
+| Understanding why an agent acted | **Current Rules** shows applicable approved rules. **Decisions & rulings** distinguishes an agent's recommendation from your approval. A proposal can wait for your decision while unrelated work continues. |
+| Managing model usage | Browsing Workbench and saving or reading a handoff make no model call. An agent spends tokens composing a summary or reading it into a model session. A default resume packet is limited to 12,000 bytes, about 3,000 estimated tokens. An explicit dispatch, retry, or supported wake can start another model turn. Wakes start off with zero budget. Use `agent-mesh doctor --context-budget` for a local context estimate. Actual usage comes from your provider. |
+
+**Upgrade an existing project after v0.5.0 is published**
+
+1. Have your agent back up the project's `.agent-mesh/` and identify every CLI,
+   hook, and Workbench service that reads it. If a service is shared, include
+   the other projects it serves in the compatibility check.
+2. Have the agent verify v0.5.0 against a private copy first. It should report
+   the chain check, whether normal project views open, and which installed
+   programs must change together. Keep a compatible v0.5 reader for recovery.
+   Once the project writes new event types, an older v0.4.2 reader cannot
+   safely take over.
+3. After those checks pass, upgrade the intended environment, refresh the
+   managed project instructions and service as needed, and verify the actual
+   CLI and Workbench can read your history. If the project still uses legacy
+   approval settings, confirm which people may approve decisions.
+4. Choose whether to enable direct asks in **Settings → Needs You**. Start
+   with one recipient and leave wake off if you want to control when paid or
+   quota-limited model work starts. Try one ordinary ask and answer, then have
+   a fresh agent resume the linked work. Existing evidence-bearing asks in the
+   portable build support viewing their evidence. Creating or revising those
+   asks and submitting new ordinary answers to them are disabled.
+
+**Give this to your agent**
+
+> I already use Agent Mesh v0.4.2 in this repository. Prepare an in-place
+> upgrade to the released v0.5.0 using the steps above. Show me the backup,
+> the compatibility result, and what will change in my agent instructions.
+> Preserve my project history, sharing settings, and existing instructions
+> outside the managed block. Ask me who should receive direct asks and whether
+> I want any model wakes. Show me one ask and one resumed handoff afterward.
+
+[Runtime checks and commands](#match-cli-and-workbench-runtimes) ·
+[Release upgrade checklist](../CHANGELOG.md#upgrade-steps) ·
+[Handoff behavior and size limits](domains/handoffs.md)
+
+## Adding Agent Mesh to a new project
+
 This file is for the coding agent that is adding `agent-mesh` to a target
 repository. Do not require the human to read these docs. Use this repository as
 the source of truth, inspect the target repository yourself, and ask the human
@@ -10,8 +62,8 @@ The human should be able to use either flow. The PyPI wheel installs the runtime
 and command-line tools; the official GitHub repository supplies the adoption
 documents:
 
-1. Install `my-agent-mesh` from PyPI, give the agent the target repository, and
-   require it to read the official sources at
+1. Install the published package using [Fresh Setup Commands](#fresh-setup-commands).
+   Give the agent the target repository and require it to read the official sources at
    <https://github.com/cbalgeman/agent-mesh/blob/main/README.md> and
    <https://github.com/cbalgeman/agent-mesh/tree/main/docs> before setup.
 2. Point an agent at the GitHub repository URL and let the agent read these
@@ -39,9 +91,10 @@ and implement.
 If the human gives you only the repository path or URL, treat this as the task:
 
 ```text
-Add Agent Mesh to my target repository. Install or upgrade `my-agent-mesh` from
-PyPI. Read the official README and adoption, configuration, privacy, and
-migration docs from https://github.com/cbalgeman/agent-mesh/tree/main; those
+Add Agent Mesh to my target repository. Install the published
+`my-agent-mesh==0.5.0` package from PyPI once available. Read the official README
+and adoption, configuration, privacy, and migration docs from
+https://github.com/cbalgeman/agent-mesh/tree/main. Those
 documents are not bundled in the installed wheel. Inspect my target repo;
 summarize the setup decisions I need to make; and ask me only for missing
 choices. Wait for my response, record my durable choices as Proposed Agent Mesh
@@ -61,13 +114,15 @@ before modifying the target repo:
 - [`docs/configuration.md`](https://github.com/cbalgeman/agent-mesh/blob/main/docs/configuration.md)
 - [`docs/dispatch-contract.md`](https://github.com/cbalgeman/agent-mesh/blob/main/docs/dispatch-contract.md)
 - [`docs/review-assurance-contract.md`](https://github.com/cbalgeman/agent-mesh/blob/main/docs/review-assurance-contract.md)
+- [`docs/domains/decision-invariants.md`](https://github.com/cbalgeman/agent-mesh/blob/main/docs/domains/decision-invariants.md)
 - [`docs/privacy.md`](https://github.com/cbalgeman/agent-mesh/blob/main/docs/privacy.md)
 - [`docs/migration.md`](https://github.com/cbalgeman/agent-mesh/blob/main/docs/migration.md)
 
 Use `docs/migration.md` when the target repository already has coordination
 scripts, markdown queues, issue labels, chat exports, or task boards. Use
 `docs/configuration.md` for participant names, aliases, identity defaults, and
-generated compatibility views.
+generated compatibility views. Use `docs/domains/decision-invariants.md` before
+activating structured rules or generating a rules compatibility projection.
 
 ## Adoption Boundaries
 
@@ -148,6 +203,50 @@ After a promotion, verify the canonical record and source chain with
 `agent-q trace <REQ-or-RES-id> --show-source`. Never scrape or mirror an entire
 chat session as an adoption default.
 
+## Match CLI and Workbench runtimes
+
+Every CLI, hook, agent integration, and Workbench that accesses one project must
+support the event kinds already in that project's canonical log. A Workbench
+upgrade does not upgrade a separately installed `agent-q`. Matching version
+strings alone are insufficient: an editable installation can retain the same
+version label while its code and supported events have changed.
+
+Use `agent-mesh doctor --json` from the exact intended runtime to inspect its
+module path, interpreter, distribution version, and installation kind. Compare
+that provenance with the Workbench's reported package location and code-current
+status. A projection version describes that implementation's derived database;
+it is not a negotiated compatibility guarantee or permission to downgrade.
+
+For an existing repository, invoke the verified environment explicitly while
+alignment is pending. Each agent must bind its own public instance handle:
+
+```bash
+"/absolute/path/to/runtime/bin/agent-mesh" --instance "<your-public-handle>" doctor --json
+"/absolute/path/to/runtime/bin/agent-q" --instance "<your-public-handle>" verify-chain
+"/absolute/path/to/runtime/bin/agent-q" --instance "<your-public-handle>" human-actions config --json
+"/absolute/path/to/runtime/bin/agent-q" --instance "<your-public-handle>" decisions preflight --path "<planned-path>" --json
+```
+
+Run these from the target repository. The human-actions read applies when Needs
+You is in use; also verify every other domain the integration needs. Hash-chain
+success proves integrity, not semantic support. Missing commands, failed replay,
+or incomplete context require runtime alignment, not an empty-context fallback.
+Do not automatically register an identity merely to repair an older reader.
+
+In particular, an older reader can report `AGENT_INSTANCE_REQUIRED` for a valid
+directly human-authored Needs You configuration when that human participant also
+has an active agent instance. Preserve the original event and human author. Do
+not add AI attribution, retire an instance, delete projections as a supposed
+format conversion, or rewrite history to make the old reader pass.
+
+Once an approved compatible artifact is available, align agent entry points and
+the managed Workbench through their supported installation/service procedures.
+Verify actual loaded provenance and domain reads after activation before enabling
+new writers. If the log already contains newer events, continue using a verified
+compatible reader; switching off the feature does not remove its history or make
+a downgrade safe. Global installation and service changes remain explicit
+operator actions, separate from a temporary absolute-path invocation.
+
 ## Backlog ID Allocation
 
 Create a normal project backlog item without manually coordinating a
@@ -167,6 +266,46 @@ if that ID already exists. The compatibility `upsert` surface can also allocate
 an ID when omitted, but normal creation should use `backlog create`. Existing
 arbitrary or temporary ULID-form backlog IDs remain valid without format-specific
 compatibility code.
+
+## Retry-Safe Canonical Writes
+
+For automation, give request, reply, backlog create/update/upsert, decision
+proposal, and ruling record/revise writes a stable operation key and request a
+machine receipt:
+
+```bash
+agent-mesh request --to agent \
+  --operation-key onboarding-review-1 --output json \
+  "Review onboarding" "Return a material response on this request."
+```
+
+The key is scoped by domain and action and is bound to the normalized input.
+The same key and same input returns the original canonical event; changed input
+returns `WRITE_OPERATION_CONFLICT` without mutation. Do not put credentials or
+private body text in the key. The canonical event contains the input digest, not
+a duplicate body. A key is optional for interactive compatibility, but without
+one an interrupted append can be reported only as `indeterminate`. Keys with
+credential field names or recognizable credential-token forms are rejected.
+
+`--output json` returns `agent-mesh.write-receipt.v1` on a canonical write and
+`agent-mesh.cli-error.v1` on failure. Stable exits are: `0` complete, `2`
+invalid request, `3` context unavailable, `4` not found, `5` context incomplete,
+`6` committed but derived state unavailable, `7` indeterminate, and `8`
+same-key changed-input conflict. A committed receipt wins over projection
+failure; repair or rebuild the derived state instead of creating another event.
+Receipts include safe argv arrays for the next exact read and Workbench link.
+Failures include bounded recovery metadata; an identity-attribution rejection
+names the public-handle binding prefix and environment variable. These arrays
+are data, not shell strings, and never include credentials or body text.
+
+Use `agent-mesh --help`, `agent-q --help`, and nested `--help` before guessing
+syntax. `agent-q search <text> --json` searches one verified current-project
+snapshot across the available canonical registers. Repeat `--domain` to narrow
+the set and use `--mode exact` for whole-field equality. The envelope includes
+row and rendered-byte bounds, matched/returned/omitted counts, exact project
+identity, safe follow-up argv arrays, and explicit unavailable-domain status.
+The future `documents` domain is unavailable until a document library is
+configured; it is not reported as an empty result and returns exit `3`.
 
 ## Legacy Project Identity Migration
 
@@ -206,13 +345,18 @@ never reassigned.
    - which human identities—not agent participants—may directly approve
      decisions.
 6. Ask the human only for choices that cannot be inferred; then wait for the human's response before implementing the setup.
-7. Install or upgrade the published package with
-   `python -m pip install --upgrade my-agent-mesh`, then run
-   `agent-mesh --version`, `agent-q --version`, and `agent-mesh doctor`. The
-   doctor output distinguishes editable working-tree code from an installed
-   distribution and names the module and Python interpreter in use.
+7. Install the published v0.5.0 package as shown in
+   [Fresh Setup Commands](#fresh-setup-commands), then check both CLI versions.
+   Run `agent-mesh doctor` after adoption. Its output distinguishes editable
+   working-tree code from an installed
+   distribution and names the module and Python interpreter in use. For an
+   existing project, complete [runtime alignment](#match-cli-and-workbench-runtimes)
+   before enabling a domain that older readers do not support.
 8. Initialize or update the target repo using the approved participants and
-   defaults so the decision log is available.
+   defaults so the decision log is available. If an existing project reports
+   legacy participant compatibility, the project owner must
+   [configure the explicit human approvers](configuration.md#separate-direct-human-decision-approval-from-agent-participants)
+   before adoption can pass. Existing acceptances remain valid.
 9. If parallel work contexts need direct attribution or handoffs, configure a
    trusted runtime integration to perform the automatic identity handshake. Use
    `agent-mesh instance register --handle <participant>-<durable-role>` only as
@@ -240,7 +384,9 @@ never reassigned.
    does this automatically; for an existing initialized repo, run
    `agent-mesh projects register --repo .`. Registration is inferred operational
    metadata, not a project choice, so do not ask the human to edit or approve an
-   allowlist.
+   allowlist. Registration only enrolls the repository in Workbench; it does not
+   prove that managed instructions are installed, legacy decision sources were
+   inventoried, or any proposed decision received human acceptance.
 12. Record each durable setup choice as a Proposed decision. Do not record
     secrets or transient troubleshooting answers as decisions. Never accept a
     decision on the human's behalf.
@@ -258,9 +404,15 @@ never reassigned.
     printed by the command. Use the manual server only when the native user
     supervisor is unavailable.
 17. Confirm the new repo appears in the Workbench repository selector. Show the
-    human the Workbench's Decisions tab and report exactly what changed,
-    which user decisions were recorded, what was verified, and what input is
-    still needed.
+    human the Workbench's Decisions tab and **Needs You** tab, and report exactly
+    what changed, which user decisions were recorded, what was verified, and
+    what input is still needed. The first selection of an unconfigured repository
+    shows **Finish setting up Needs You** with a link to that repository's
+    settings. Explain that a Curator is an optional agent session that may rank
+    and explain direct asks but cannot answer, approve, delegate, or act for the
+    human. This card is derived from repository configuration state; do not
+    create a Human Action to bootstrap a feature that is still disabled, and do
+    not save the human-only configuration on their behalf.
 
 ## Record the Human's Setup Decisions
 
@@ -271,17 +423,17 @@ direct human action even when the human already endorsed the choice in chat. If
 `.agent-mesh/` does not exist yet, initialize it with the approved identities
 first; then record the proposals before making the remaining workflow changes.
 
-Choose the next unused project-local decision ID after checking
-`agent-q decisions list`. For a compact group of onboarding choices, a `note`
-tier decision is usually sufficient:
+Let the proposal command allocate the next project-local decision ID. For a
+compact group of onboarding choices, a `note` tier decision is usually
+sufficient:
 
 ```bash
 agent-mesh decision propose \
-  --id D001 \
   --title "Agent Mesh project setup" \
   --tier note \
   --context "The human reviewed the onboarding choices." \
-  --decision "Use human and agent as participants; use agent as the default recipient; keep Agent Mesh state local-only."
+  --decision "Use human and agent as participants; use agent as the default recipient; keep Agent Mesh state local-only." \
+  --operation-key onboarding-setup-decision-1
 ```
 
 Do not run the acceptance command as an agent. Ask the human to use Workbench's
@@ -296,7 +448,7 @@ agent-mesh decision accept D001 \
 agent-q decisions show D001
 ```
 
-Replace the example ID, identities, and decision text with the approved
+Replace the returned ID, identities, and decision text with the approved
 project-local values. Use separate decisions when choices have different owners,
 lifecycles, or consequences. The event log is canonical; the Workbench reads its
 SQLite projection and displays the records in the Decisions tab. Confirm that
@@ -313,6 +465,7 @@ Basic human plus one agent:
 ```bash
 agent-mesh init \
   --participants human,agent \
+  --human-approvers human \
   --default-sender human \
   --default-recipient agent \
   --state-sharing local-only
@@ -323,6 +476,7 @@ Claude primary plus Codex reviewer:
 ```bash
 agent-mesh init \
   --participants human,claude,codex \
+  --human-approvers human \
   --default-sender human \
   --default-recipient claude \
   --state-sharing local-only
@@ -340,40 +494,45 @@ externalized bodies; attachments and generated runtime state remain local.
 
 Append-only corrections do not remove prior bytes, and current Agent Mesh has no
 automatic redaction, retention, or privacy-export command. Before recording
-sensitive material or sharing a repository, read `docs/privacy.md` and the
-`docs/privacy-lifecycle.md` contract. Development provenance is tracked by
-decision `D008` in the full development checkout. Public packages do not include
-that canonical decision state. Current CLI help and release notes must
-independently advertise any capability that later lands.
+sensitive material or sharing a repository, read [Privacy](privacy.md) and the
+[Privacy lifecycle contract](privacy-lifecycle.md).
 Emergency canonical or Git-history rewriting, attachment deletion, remote
 updates, and backup destruction always require a separate reviewed plan and
 direct human authorization.
 
 ## Fresh Setup Commands
 
-Run from the target repository. Replace the source path and identities with the
-actual values for the project.
+Once v0.5.0 is available on PyPI, install it in the Python environment your agent
+will use. From the target repository, replace the example identities with the
+values agreed for the project. Both version commands should report `0.5.0`.
 
 ```bash
-python3 -m pip install -e /path/to/agent-mesh
+python -m pip install "my-agent-mesh==0.5.0"
+agent-mesh --version
+agent-q --version
 agent-mesh init \
   --participants human,agent \
+  --human-approvers human \
   --default-sender human \
   --default-recipient agent \
   --state-sharing local-only
 agent-mesh adopt --repo .
 agent-mesh adopt --repo . --check
+agent-mesh doctor --json
 agent-q status
-agent-q verify-chain .agent-mesh/events.jsonl
+agent-q verify-chain
 agent-mesh projects list
 ```
 
-Then create and inspect a smoke-test request:
+Then create a Messages smoke-test request using
+[your own public handle](agent-instances.md#bind-and-address-work-by-handle).
+Use the request ID returned by the first command to inspect the request.
 
 ```bash
-agent-mesh request --to agent "Smoke test" "Confirm agent-mesh is installed."
-agent-q list --status open
-agent-q packet --id <REQ-id>
+agent-mesh --instance "<your-public-handle>" request --to agent \
+  "Smoke test" "Confirm Agent Mesh is installed."
+agent-q --instance "<your-public-handle>" list --status open
+agent-q --instance "<your-public-handle>" packet --id "<REQ-id>"
 ```
 
 Install or refresh the automatic Workbench service after verification unless the
@@ -384,14 +543,11 @@ agent-mesh workbench service install --repo . --host 127.0.0.1 --port 8767 --ope
 agent-mesh workbench service status
 ```
 
-Agent Mesh defines native supervisor formats for macOS (`launchd`), Linux
-(`systemd --user`), or Windows (Task Scheduler). D015 activates the install-once,
-per-user service only on macOS and Linux, where it starts at sign-in and restarts
-after a process failure. Activation fails closed on Windows before filesystem or
-Task Scheduler mutation. Windows support is deferred until reparse-safe relative
-handles, durable replacement, and an installed recovery vertical are separately
-approved and verified. The supported desktop setup does not require an
-administrator account. Re-running `service install` is safe and updates the
+The per-user service uses `launchd` on macOS and `systemd --user` on Linux.
+It starts at sign-in and is configured to restart after a process failure.
+On Windows, Agent Mesh can render a Task Scheduler definition, but activation
+refuses before changing files or invoking Task Scheduler. The supported setup
+does not require an administrator account. Re-running `service install` updates the
 existing definition, so each adopting agent should run it instead of asking
 whether another repo already installed the service.
 
@@ -400,10 +556,15 @@ process per project. Registered repositories appear in the repository selector.
 After the adopting agent installs the service, the human can open the bookmark
 without opening a terminal. The managed page replaces the command strip with
 automatic-startup status and a `Reconnect` button. When a restart leaves an
-already-open page with the prior access token, the page automatically reloads
-the latest private bookmark once. A successful health check clears that bounded
-attempt so a later restart can recover too; `Reconnect` remains the explicit
-fallback. When an endpoint-capable managed process reports exact
+already-open page with the prior access token or an older embedded code
+fingerprint, the page automatically reloads the latest private bookmark once.
+A generation reload preserves the validated repository, tab, record, detail,
+filter, and sort route. An HTTP-served managed page reloads its current loopback
+origin with the existing fragment-token bootstrap instead of attempting a
+browser-blocked HTTP-to-file navigation. A successful health check from the
+matching page generation clears that bounded attempt so a later restart can
+recover too; `Reconnect` remains the explicit fallback. When an endpoint-capable
+managed process reports exact
 `WORKBENCH_RESTART_REQUIRED`, the bookmark first records one attempt in its URL,
 then sends one authenticated zero-body request to the fixed restart endpoint.
 The server closes new POST admission, waits at most ten seconds for admitted
@@ -422,8 +583,8 @@ If drift is present when a request is admitted, the health endpoint reports
 server checks again after parsing and before dispatch, then latches the
 restart-required state so an older in-flight response cannot re-enable controls.
 These checks are fail-closed drift detection, not filesystem-update/request
-synchronization. A process from before the restart endpoint needs one final
-explicit stop followed by service installation to establish D015 ownership.
+synchronization. Stop a process that predates the restart endpoint before
+installing the managed service.
 Endpoint-capable reachable managed processes can retire through the bounded
 protocol; offline or broken configured services still require restart, repair,
 or direct-human relinquishment/uninstall. Stop/start an authorized manual server
@@ -437,19 +598,9 @@ configured host and port. A bounded bookmark health request can therefore
 provide on-demand relaunch pressure after exit `75`, even when the GUI domain
 defers unconditional `KeepAlive` work. Existing launchd installations need
 `agent-mesh workbench service repair --repo <path>` or a fresh install to receive
-that definition. Task Scheduler output is conformance-only while D015 Windows
-activation is deferred. Rendered intent is not evidence that an installed
-supervisor actually relaunched exit 75. The release evidence matrix is:
-
-| Platform | Endpoint and runner evidence | Installed-supervisor relaunch |
-|---|---|---|
-| macOS | Two controlled live source-drift requests returned `202` and each old runner exited `75`. | Verified on 2026-09-01: launchd retained the named listener, started a replacement, rotated the private bookmark token, and authenticated health returned ready. |
-| Linux | Not exercised in the release environment. | Unverified. |
-| Windows | Rendered task uses schema-valid retry count `3`; D015 activation rejects lifecycle mutation. | Deferred by D015. |
-
-The managed panel keeps exact status, start, restart, and install commands
-visible and copyable when recovery is unavailable. A platform becomes verified
-only after a named installed vertical proves exactly one relaunch.
+that definition. Installed-supervisor recovery after exit `75` was verified on
+macOS. Recovery on Linux remains unverified. The managed panel keeps exact
+status, start, restart, and install commands visible when recovery is unavailable.
 
 Use these lifecycle commands for diagnosis or removal:
 
@@ -468,8 +619,8 @@ Relinquishment closes new Workbench admission, waits at most ten seconds for
 admitted requests, disables native supervisor relaunch, and only then records
 manual authority. A timeout or supervisor-removal failure changes no ownership
 state. If an interrupted Workbench dispatch has a canonical run ID, the command
-returns the exact direct-CLI `agent-q recover --resolve-dispatch=...` action;
-dispatch recovery remains a separate D014 operation.
+returns the exact direct-CLI `agent-q recover --resolve-dispatch=...` action.
+Run that dispatch recovery command separately.
 After relinquishment, only explicit `service start` or `service install` can
 reclaim managed ownership, and the human must type `ACTIVATE`. `service open`
 does not implicitly reactivate, and `repair` cannot replace that human action.
@@ -487,8 +638,12 @@ ID against the registry before every read or write. Feedback requests,
 attachments, request-status changes, and backlog updates must therefore be
 recorded only in the active repo's `.agent-mesh/` state. Decision reads use the
 same boundary. Workbench decision creation, revision, and acceptance routes do
-as well. Never add
-an API that accepts a browser-supplied filesystem path. The generated page also
+as well. Do not let an ordinary project-backed API accept a browser-supplied
+filesystem path. The Document Library is the narrow exception: its authenticated
+preview route resolves one absolute directory without changing authority, and
+its separate authorization route requires the exact preview digest, exact human
+confirmation phrase, and configured direct-human identity before creating a
+private machine-local root grant. The generated page also
 uses an automatic per-server access token and restricted CORS origins; do not
 replace either control with wildcard browser access. The server rejects
 non-loopback hosts, the HTTP launch page receives its token only through the URL
@@ -506,6 +661,25 @@ Its persisted modes are `absent`, `activating`, `configured`, and `relinquished`
 `verified`, `configured_unavailable`, `invalid`, and `legacy_uninitialized` are
 observations, not persisted modes. `service status` prints the current generation
 and monotonic ownership revision without exposing the token.
+
+The Workbench Library automatically grants human browsing, bounded local
+indexing, and agent query for registered project roots because those agents and
+the human already have repository access. A chosen folder or the entire
+operating-system account home is never inferred from a referenced document: the
+human must add it explicitly in Library after reviewing the resolved path,
+exact scan and storage bounds, exclusion categories, and consequences. External
+roots start with agent query disabled;
+the authority remains separate, but Workbench does not expose an enable action
+until the bounded query unit lands. Indexing is derived, private
+Workbench state. It excludes hidden and sensitive namespaces, symbolic links,
+hard links, device crossings, executables, archives, oversized files, unsupported
+encodings, and content beyond the documented scan and storage bounds. Revoking
+an external root disables it and purges indexed content no longer covered by
+another active root. It does not delete source files, canonical history, browser
+history, backups, or content already delivered to an agent. The Library authority
+unit exposes root status, progress, omissions, and non-sensitive indexed metadata.
+Its default document list does not return physical paths or content digests; document
+rendering, search, pins, collections, and deep links require their later units.
 
 For the automatic service, report these outputs to the human:
 
@@ -541,9 +715,10 @@ private managed bookmark and stop a verified manual server from the terminal
 that launched it. If managed authority is configured but unavailable, run
 `agent-mesh workbench service status`, use `restart` or `repair`, or have the
 human explicitly run `service relinquish`/`uninstall` before starting the manual
-server. Missing or malformed ownership state is fail-closed. On the first D015
-upgrade, explicitly stop every pre-D015 Workbench process, then run `service
-install`; a manual launch initializes `absent` only after bounded proof that no
+server. Missing or malformed ownership state is fail-closed. When upgrading a
+Workbench installation that predates managed ownership, explicitly stop its
+running processes, then run `service install`. A manual launch initializes
+`absent` only after bounded proof that no
 managed definition, metadata, bookmark, or prior activation marker exists.
 The production authority root is derived from the OS account and ignores
 inherited `HOME`, XDG, and Agent Mesh configuration overrides. The account-home
@@ -598,10 +773,11 @@ adoption healthy.
 
 Tell the human to bookmark the Workbench file path. With the automatic service,
 the native supervisor starts the server at sign-in and the page retries its
-connection when opened or focused. An exact managed-token mismatch triggers one
-automatic reload of that private bookmark; other authorization failures remain
-visible and do not auto-navigate. Exact stale-code output may additionally
-trigger the single bounded supervised-restart attempt described above. A drain
+connection when opened or focused. An exact managed-token mismatch or a health
+response whose code fingerprint differs from the page's embedded fingerprint
+triggers one automatic reload of that private bookmark; other authorization
+failures remain visible and do not auto-navigate. Exact stale-code output may
+additionally trigger the single bounded supervised-restart attempt described above. A drain
 timeout, a stale replacement, or an expired relaunch window stops automatic
 recovery and displays status, restart, repair, and direct-human relinquishment
 surfaces. Reopening the unmarked bookmark is a new direct user action. With an
@@ -630,6 +806,12 @@ Follow the shadow-first process in `docs/migration.md`:
 5. Let agents review a dry-run import before appending events.
 6. Keep compatibility views pointed at shadow paths until the project owner
    approves cutover.
+
+`agent-mesh adopt --check` validates the canonical decisions already stored in
+Agent Mesh. It does not scan historical documents or chats and never interprets
+zero canonical decisions as proof that no legacy decisions exist. The command
+therefore reports canonical decision schema health separately and labels the
+legacy-source inventory as not evaluated.
 
 When migrating, map the old workflow into Agent Mesh concepts explicitly:
 
@@ -714,9 +896,12 @@ Run the smallest useful set for the setup:
 
 ```bash
 agent-q status
+agent-q search <text> --json
 agent-q list --status open
 agent-q packet --id <REQ-id>
 agent-q context bootstrap --pretty
+agent-q context bootstrap --full --pretty
+agent-q context rehydrate --lane <exact-lane> --path <repo-relative-path> --pretty
 agent-q decisions preflight --path <repo-relative-path> --json
 agent-q decisions preflight --path <repo-relative-path> --digest
 agent-mesh doctor --context-budget
@@ -735,12 +920,24 @@ for model or harness changes. It reads one verified canonical snapshot and only
 the fixed managed-contract targets. It does not scan `.claude`, install hooks,
 copy decision meanings, or mutate `.agent-mesh`.
 
+Ordinary bootstrap omits the byte-stable protocol manual and returns its exact
+`--full` discovery argv instead. Use `--full` only when an adapter or operator
+needs the closed protocol catalog. For resumed work, `agent-q context rehydrate`
+selects one exact checkpoint and emits the compact D022 packet; full bodies and
+unrelated history remain follow-up reads.
+
 Exit `0` means retrieval was complete, not that lifecycle integration exists.
 The sibling context-delivery report may truthfully show every capability as
 `unreported` without changing adoption health or exit codes. Exit `2` means an
 explicit prior cursor, delivery report, or mapping fixture was invalid. Exit
 `3` means context was unavailable or incomplete; never treat it as an empty
 result.
+
+Bootstrap identity status is separate from retrieval completeness. An unbound,
+unknown, or inactive AI-agent identity appears in `warnings`; resolve it before
+the first canonical write. A rejected write requested with `--output json`
+returns a safe `binding_argv_prefix` and `binding_env` rather than leaving the
+operator to infer the required attribution.
 
 Harnesses can retain only the structured cursor and supply it later with
 `--prior-cursor`. The cursor is project-private, forgeable comparison metadata,
@@ -770,12 +967,14 @@ actual `Edit` or `Write` path without making a permission decision.
 
 `agent-mesh doctor --context-budget` measures the configured repository-root
 instruction files, declared representative per-prompt context files, and
-representative `preflight --digest` output. The default
+one default compact bootstrap plus representative `preflight --digest` and
+structured-rule output. The default
 files are `AGENTS.md`, `CLAUDE.md`, and `MEMORY.md`; missing files contribute
 zero bytes and unsafe or changing files make the report incomplete. Token counts
 use a transparent four-bytes-per-token estimate rather than claiming a provider
 tokenizer result. `residency_status` remains `unknown` for files and `potential`
 for hook samples because Agent Mesh cannot prove what a harness actually loaded.
+The report explicitly does not claim the aspirational 1,000-token target.
 
 Use `--scope registered-projects` only when you deliberately want a machine-wide
 comparison across the explicit Agent Mesh project registry. The command does not

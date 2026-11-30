@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from agent_mesh.core.hashing import SENTINEL_PREV_HASH, hash_event_line
+
+_WORKBENCH_WRITE_ADMISSION: ContextVar[Callable[[], None] | None] = ContextVar(
+    "workbench_write_admission", default=None,
+)
 
 EVENT_LOG_PARTIAL_CORRUPTION = "EVENT_LOG_PARTIAL_CORRUPTION"
 EVENT_LOG_TAIL_MISMATCH_AT_COMMIT = "EVENT_LOG_TAIL_MISMATCH_AT_COMMIT"
@@ -61,11 +67,37 @@ def recover(events_path: str | Path, journal_dir: str | Path) -> RecoveryReport:
     """Recover all leftover event journals, or raise a STOP-LINE exception."""
     path = Path(events_path)
     directory = Path(journal_dir)
-    report = RecoveryReport()
-    if not directory.exists():
-        return report
+    # Writers hold the mesh lock, so this inventory remains stable through the
+    # scan. Ordinary empty-journal appends need neither a reader probe nor a
+    # second child lease; the final append still has its own admission gate.
+    groups = _journal_groups(directory) if directory.exists() else {}
+    if not groups:
+        return RecoveryReport()
+    # Domain writers can recover before reaching append_event. Recovery itself
+    # writes canonical bytes and projections, so request admission belongs here
+    # as well as at the final append boundary.
+    admission = _WORKBENCH_WRITE_ADMISSION.get()
+    if admission is not None:
+        admission()
+    # events captures and removes this capability from the environment at
+    # bootstrap so reader probes and provider grandchildren cannot inherit it.
+    from agent_mesh.core.events import _WORKBENCH_INVOCATION
 
-    groups = _journal_groups(directory)
+    if _WORKBENCH_INVOCATION:
+        from agent_mesh.config import config_from_agent_dir
+        from agent_mesh.workbench_service import workbench_invocation_recovery_lease
+
+        config = config_from_agent_dir(path.parent)
+        with workbench_invocation_recovery_lease(
+            config, events_path=path, journal_dir=directory, raw_envelope=_WORKBENCH_INVOCATION,
+        ):
+            return _recover(path, groups)
+    return _recover(path, groups)
+
+
+def _recover(path: Path, groups: dict[str, dict[str, Path]]) -> RecoveryReport:
+    """Scan and repair only after any Workbench admission has succeeded."""
+    report = RecoveryReport()
     for event_id, suffixes in sorted(groups.items()):
         if "intent" in suffixes and "committed" in suffixes:
             _stop(report, EVENT_LOG_JOURNAL_INVARIANT_VIOLATED, event_id)

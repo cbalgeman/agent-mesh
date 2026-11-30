@@ -48,6 +48,9 @@ def runtime_profile_revision(profile: RuntimeProfile) -> dict[str, object]:
         "provider": profile.provider,
         "adapter": profile.adapter,
         "version": profile.version,
+        "version_policy": profile.version_policy,
+        "minimum_version": profile.minimum_version,
+        "blocked_versions": list(profile.blocked_versions),
         "model": profile.model,
         "durable_role": profile.durable_role,
         "role": profile.role,
@@ -65,6 +68,8 @@ def runtime_profile_revision(profile: RuntimeProfile) -> dict[str, object]:
         "driver_protocol": profile.driver_protocol,
         "driver_manifest_sha256": profile.driver_manifest_sha256,
     }
+    if profile.governing_delivery == "required":
+        authority["governing_delivery"] = "required"
     encoded = json.dumps(authority, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {**authority, "digest": hashlib.sha256(encoded).hexdigest()}
 
@@ -220,7 +225,7 @@ def preflight_runtime_profile(
             binary_path=binary_path,
             checks=tuple(checks),
             _host_preflight_proof=_HOST_PREFLIGHT_PROOF,
-            **_receipt_metadata(profile, binary_path, observed),
+            **_receipt_metadata(profile, binary_path, observed, observed_version=""),
         )
 
     assert driver is not None
@@ -307,13 +312,26 @@ def preflight_runtime_profile(
         )
         for check in driver_checks
     ]
+    observed_version = next(
+        (
+            check.observed_value
+            for check in classified_driver_checks
+            if check.name == "version" and check.observed_value
+        ),
+        "",
+    )
     return RuntimePreflightResult(
         profile_name=profile.name,
         target=profile.target,
         binary_path=binary_path,
         checks=tuple([*generic_checks, *classified_driver_checks]),
         _host_preflight_proof=_HOST_PREFLIGHT_PROOF,
-        **_receipt_metadata(profile, binary_path, observed),
+        **_receipt_metadata(
+            profile,
+            binary_path,
+            observed,
+            observed_version=observed_version,
+        ),
     )
 
 
@@ -321,6 +339,8 @@ def _receipt_metadata(
     profile: RuntimeProfile,
     binary_path: Path | None,
     observed: datetime,
+    *,
+    observed_version: str,
 ) -> dict[str, str]:
     profile_digest = str(runtime_profile_revision(profile)["digest"])
     binary_identity: dict[str, int | str] = {"state": "unavailable"}
@@ -340,6 +360,7 @@ def _receipt_metadata(
     drift_payload = {
         "profile_digest": profile_digest,
         "binary_identity": binary_identity,
+        "observed_version": observed_version,
     }
     drift_digest = hashlib.sha256(
         json.dumps(drift_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -353,6 +374,7 @@ def _receipt_metadata(
         .replace("+00:00", "Z"),
         "drift_inputs_digest": drift_digest,
         "profile_digest": profile_digest,
+        "observed_version": observed_version,
     }
 
 

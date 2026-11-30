@@ -222,6 +222,14 @@ handoff. See `docs/agent-instances.md` for commands and boundaries.
 
 ## Separate direct-human decision approval from agent participants
 
+When `agent-mesh init` creates a project, `--human-approvers` is required. It
+accepts a comma-separated, non-empty selection of configured participants and
+persists that exact membership here. Agent Mesh rejects missing, duplicate, or
+unknown identities before creating `.agent-mesh`; it never guesses from a name,
+participant order, default sender, provider, role, or instance. Re-running
+`init` with the same approvers in a different order leaves the stored order and
+authority revision unchanged.
+
 New approval events can bind an explicit human authority that is independent of
 dispatch participants, runtime profiles, and reviewer roles:
 
@@ -237,8 +245,11 @@ a successful review assurance.
 
 An existing project without `[decision_approval]` remains in the explicit
 `legacy_participants` compatibility mode. Existing acceptances stay valid and
-no decision changes status. Workbench reports the unmigrated diagnosis; review
-the actual human identities and add the table deliberately. New acceptances
+no decision changes status. `agent-mesh doctor`, `agent-mesh adopt --check`, and
+Workbench report that human review is required; review the actual human
+identities and add the table deliberately. Ordinary `agent-mesh adopt` does not
+choose approvers. Re-running `agent-mesh init` never rewrites an existing
+authority selection. New acceptances
 then record the explicit authority mode and revision that were in force for
 that event. Later configuration changes do not rewrite historical acceptance.
 
@@ -291,13 +302,13 @@ blocking transition boundary. See [Durable Dispatch](dispatch-contract.md) and
 [Review Assurance](review-assurance-contract.md) for subject, freshness, and
 typed-artifact rules.
 
-## Enable a pinned executable runtime
+## Enable a compatible provider runtime
 
 A participant identity is inert until an enabled runtime profile binds it to an
 executable. A participant may have multiple profiles; a caller must select the
 profile explicitly whenever routing would otherwise be ambiguous. Profiles are
 project-local and name every execution fact
-that must not be inherited accidentally: provider, adapter, executable version,
+that must not be inherited accidentally: provider, adapter, executable compatibility policy,
 model, role, permission mode, repository scope, capabilities, authentication and
 billing boundary, and credential denylist.
 Participant identity alone never enables execution.
@@ -320,9 +331,12 @@ provider support or exact continuity. See `docs/runtime-adapter-contract.md` and
 `docs/local-runtime-drivers.md` for the ownership, compatibility, and trust
 contracts.
 
-This example enables a subscription-backed Codex research/review profile. Pin
-the version actually installed on the machine; an upgrade deliberately makes
-preflight fail until the profile is reviewed and updated.
+This example enables a subscription-backed Codex research/review profile. The
+provider-owned executable may upgrade independently: Agent Mesh records the
+observed version and admits it only when the model, authentication, billing,
+capability, permission, and command-contract probes all pass. A minimum version
+is optional, and a small emergency denylist can exclude a confirmed bad release;
+neither requires a matrix of previously reviewed executable versions.
 
 ```toml
 [dispatch.runtime_profiles.sol_research]
@@ -330,7 +344,9 @@ target = "codex"
 provider = "openai"
 adapter = "codex-cli"
 binary = "/opt/homebrew/bin/codex"
-version = "0.146.1"
+version_policy = "contract"
+minimum_version = "0.146.1"
+blocked_versions = []
 model = "gpt-5.6-sol"
 durable_role = "independent-review"
 role = "research-reviewer"
@@ -359,7 +375,16 @@ a fresh `codex-independent-review` child handle for the launch, and becomes
 terminal when the process ends. One-shot mode remains valid and does not claim
 provider-context continuity.
 
-Use exact resumability only for a durable role whose provider context should
+Existing profiles without `version_policy` retain the legacy exact behavior and
+must keep `version = "..."`. For new profiles, prefer `version_policy =
+"contract"`. Under that policy, omit `version`; `minimum_version` is an optional
+semantic-version floor, not the compatibility authority. Unknown newer and
+preview versions remain eligible when every required runtime probe passes.
+`blocked_versions` is an optional exact-match emergency control. Agent Mesh
+freezes the observed executable version and binary identity into the short-lived
+capability evidence used by the dispatch attempt.
+
+Use provider-native resumability only for a durable role whose provider context should
 survive separate dispatcher process invocations:
 
 ```toml
@@ -368,7 +393,9 @@ target = "codex"
 provider = "openai"
 adapter = "codex-cli"
 binary = "/opt/homebrew/bin/codex"
-version = "0.153.4"
+version_policy = "contract"
+minimum_version = "0.153.4"
+blocked_versions = []
 model = "gpt-5.6-sol"
 durable_role = "builder"
 role = "implementation"
@@ -397,11 +424,14 @@ surface. Reuse the same human-facing name for related requests. Leaving it blank
 deliberately gives that request an isolated context. Existing requests inherit
 their stored feature or referenced backlog wave, and retries reuse the frozen
 request context rather than accepting a replacement workstream.
-Resumable protocol support is deliberately allowlisted to reviewed Codex CLI
-versions; the current allowlist is `0.147.0` and `0.153.4`, while one-shot profiles
-keep their ordinary exact executable-version pin.
+Resumable protocol support is negotiated from the installed Codex runtime. A
+bounded no-model preflight generates the provider's app-server JSON schemas and
+requires every method and field used by Agent Mesh, in addition to the command,
+model, authentication, sandbox, and effective-capability probes. An unfamiliar
+CLI version therefore does not require an Agent Mesh release; a missing required
+contract fails only the configured resumable profile.
 It creates or proves the exact Codex app-server thread during the automatic
-identity handshake. Supported Codex versions materialize a new persisted thread
+identity handshake. Contract-compatible Codex runtimes materialize a new persisted thread
 at its first turn, so Agent Mesh keeps that same child-bound app-server alive through the
 canonical identity, launch binding, lease, and started events, then submits the
 first turn on that connection. Later turns discover and resume the persisted
@@ -515,7 +545,7 @@ mutation, prompt echo, or provider-reference output. See
 and repair workflow.
 
 For `codex-cli`, preflight uses non-prompt CLI surfaces to verify the resolved
-binary and exact version, requested model in the model catalog, ChatGPT login,
+binary and version policy, requested model in the model catalog, ChatGPT login,
 subscription billing policy, configured sandbox, repository root, declared
 tool/network flags, and credential isolation. It also runs a bounded no-model
 probe through the actual Codex sandbox to prove effective repository/tool
@@ -587,14 +617,22 @@ per_prompt_paths = []
 Run `agent-mesh doctor --context-budget`; add `--json` for the stable
 `agent-mesh.context-budget.v1` envelope. The inventory uses fixed, no-follow
 reads of configured repository-root instruction files and generates bounded
-decision-digest samples for the configured repository-relative paths. It reports
+decision-digest and structured-rule samples for the configured
+repository-relative paths. It also measures one default compact context
+bootstrap, with the protocol manual omitted, so the report covers the managed
+contract plus the ordinary bootstrap and one representative preflight. The
+decision-digest sample matches the shipped hook
+policy, including its separately labelled, non-enforcing preview of at most
+three Proposed decisions. It reports
 candidate bytes, a four-bytes-per-token estimate, ceiling status, residency
 unknowns, exact whole-file hashes, and duplicate managed-contract blocks.
 `per_prompt_paths` may name bounded repository-relative files containing
 representative repeated-injection context. Agent Mesh measures those bytes with
 `per_prompt_candidate` residency but never executes hook code. It never recursively scans a repository or
 home directory, reads credentials, writes canonical state, or proves what a
-harness actually loaded. Ceiling overruns do not block work in 0.4.x.
+harness actually loaded. The four-bytes-per-token estimate does not claim that
+the aspirational 1,000-token target has been achieved. Ceiling overruns remain
+report-only.
 The command returns `0` for a complete report and `3` when a safety or inspection
 bound makes the report incomplete.
 
@@ -604,6 +642,83 @@ aggregate ceiling is their sum. Instruction paths are limited to root files so a
 configuration cannot turn this command into a general file scanner. One shared
 wall-clock, source-byte, and canonical-event replay budget covers enumeration,
 instruction reads, and mutation-free in-memory decision replay across the scope.
+
+## Structured decision invariants
+
+The authoritative rules remain fields of exact decision revisions. Retrieve
+them with `agent-q decisions rules` or Workbench's **Agent coordination →
+Current Rules** view. See
+`docs/domains/decision-invariants.md` for schemas, activation, deltas, bounds,
+and runtime epoch behavior.
+
+Generated Markdown is optional and off by default:
+
+```toml
+[decision_invariants]
+markdown_mode = "off" # off | separate_file | managed_block
+selector_paths = []
+separate_path = "AGENT_RULES.generated.md"
+managed_target = ""
+```
+
+Enabling either projection mode requires at least one repository-relative
+`selector_paths` value. `separate_file` owns only a marked generated root file.
+`managed_block` additionally requires an existing repository-root
+`managed_target` and updates only the unambiguous Agent Mesh marker block.
+Malformed markers, symlinks, unsafe paths, and a non-owned separate file fail
+closed. Turning the setting off stops updates but does not delete content.
+
+The context-budget report measures an enabled separate rules file unless its
+managed target is already counted in `instruction_paths`. It never runs an
+adapter or contacts a model.
+
+## Human actions and Needs You
+
+Human-action configuration is canonical revisioned state, not hand-edited TOML.
+Existing and newly adopted projects start with the domain disabled. In Workbench,
+select the repository and open **Needs You**. An unconfigured repository shows a
+one-time **Finish setting up Needs You** card; its button opens **Settings → This
+project → Configure Needs You**. Explicitly choose the eligible human recipients,
+optional active curator instance handles, and wake preference. The card is
+repository-specific and disappears after the human saves either an enabled or
+explicitly disabled configuration. The human can disable or re-enable it later
+without rewriting existing actions.
+
+Every repository has a separate configuration. The Workbench names the project
+whose settings are displayed and clears the old controls while a repository
+switch loads. **Who can receive asks?** selects participant identities that
+represent actual people and may receive and answer Needs You asks; AI-agent
+participants must not be selected. **Save configuration as** identifies the
+configured person authorizing the settings change. That identity is recorded in
+the audit trail and does not make the person the recipient of every ask. When
+there is only one authorized human, Workbench shows the identity as a value
+instead of presenting a redundant selector. Recipient selection does not come
+from participant order or default sender.
+
+A Curator is an optional agent session allowed to rank and explain direct asks
+for configured recipients. Curator selection does not grant decision approval,
+response, resolution, delegation, execution, or authority to act for the human.
+The default wake policy is `off` with zero model requests, so most users do not
+need to change the advanced delivery limits. When the human selects a non-off
+delivery policy, Workbench visibly seeds a conservative starting cap of one
+request per 3,600-second interval; the human may review and edit every bound
+before saving. Any non-off delivery policy is bounded by four independent controls:
+
+- `max_requests` is the maximum curator delivery requests in one rolling window;
+- `interval_seconds` is that moving window's duration;
+- `minimum_cooldown_seconds` prevents requests from arriving in a burst; and
+- `max_items_per_delivery` limits how many asks share one request, trading fewer
+  calls for more context in each call.
+
+Policies that can start or resume an idle curator remain unavailable unless the
+selected active runtime reports `addressed_instance_wake`. A non-off policy also
+requires a curator and a positive request budget.
+
+For the interactive CLI fallback, read the current revision with
+`agent-q human-actions config --json`, then pass that exact revision to
+`agent-mesh human-action configure`. The write requires an interactive direct
+human confirmation. See `docs/domains/human-actions.md` for the JSON shape,
+Needs You sources, Attention ordering, bounded reads, and delegation boundary.
 
 ## Machine-Local Workbench Registry
 

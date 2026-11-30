@@ -79,7 +79,15 @@ def main() -> int:
         if executable is None:
             return _warning("agent-q is not available on PATH")
         completed = subprocess.run(
-            [executable, "decisions", "preflight", "--path", relative, "--digest"],
+            [
+                executable,
+                "decisions",
+                "preflight",
+                "--path",
+                relative,
+                "--include-proposed",
+                "--digest",
+            ],
             cwd=root,
             text=True,
             encoding="utf-8",

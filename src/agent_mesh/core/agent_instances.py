@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping
 
+from agent_mesh.core.hashing import canonical_json
+
 INSTANCE_ENV_VAR = "AGENT_MESH_INSTANCE_ID"
 RESERVED_INSTANCE_ENV_VARS = frozenset(
     {
@@ -55,10 +57,12 @@ INSTANCE_ADAPTER_TRUST_SOURCES = frozenset(
 INSTANCE_SESSION_IDENTITY_MODES = frozenset({"exact", "none", "legacy"})
 INSTANCE_TERMINAL_OBSERVATION_MODES = frozenset({"process", "provider", "none", "legacy"})
 INSTANCE_CONTRACT_VERSION = 2
+INSTANCE_FULL_RECORD_REVISION_DOMAIN = "agent-mesh.instance-full-record-ref.v1"
 ACTOR_SHADOW_FIELDS = {
     "req_created": "from",
     "res_posted": "from",
     "req_status_changed": "actor",
+    "req_hygiene_changed": "actor",
     "decision_accepted": "accepted_by",
     "backlog_event_recorded": "actor",
 }
@@ -76,6 +80,24 @@ _BOUND_INSTANCE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 class AgentInstanceError(ValueError):
     """An instance registration, address, or attribution is invalid."""
+
+
+def instance_full_record_revision(conn: Any, row: Any) -> str:
+    """Bind the projected instance and its aliases, not just address authority."""
+
+    aliases = [
+        {key: alias[key] for key in ("label", "is_primary", "event_seq")}
+        for alias in conn.execute(
+            "SELECT label,is_primary,event_seq FROM agent_instance_aliases "
+            "WHERE instance_id=? ORDER BY label", (row["id"],)
+        )
+    ]
+    material = {"instance": {key: row[key] for key in row.keys()}, "aliases": aliases}
+    digest = hashlib.sha256()
+    digest.update(INSTANCE_FULL_RECORD_REVISION_DOMAIN.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(canonical_json(material))
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -211,6 +233,7 @@ def resolve_authoring_actor(
     *,
     default_actor: str,
     explicit_actor: str | None = None,
+    configured_participants: Iterable[str] | None = None,
 ) -> str:
     """Resolve the canonical actor for the currently bound authoring instance."""
 
@@ -223,9 +246,21 @@ def resolve_authoring_actor(
         raise AgentInstanceError(f"AGENT_INSTANCE_UNKNOWN: {selected}")
     _require_active(instance)
     if explicit_actor is not None and requested != instance.participant:
+        # Treat repeating the already-bound public handle in an actor flag as
+        # redundant input.  The canonical actor remains the participant that
+        # owns the instance; an unrelated participant still fails closed.
+        if (
+            requested == selected
+            and not INSTANCE_ID_RE.fullmatch(selected)
+            and configured_participants is not None
+            and requested not in configured_participants
+        ):
+            return instance.participant
         raise AgentInstanceError(
             f"AGENT_INSTANCE_ACTOR_MISMATCH: {instance.label} belongs to "
-            f"{instance.participant!r}, not {requested!r}"
+            f"participant {instance.participant!r}, not {requested!r}; actor flags take a "
+            "participant, so omit the actor flag when --instance is bound or use the "
+            "owning participant"
         )
     return instance.participant
 

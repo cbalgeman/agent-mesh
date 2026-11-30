@@ -11,17 +11,37 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape as xml_escape
 
 from agent_mesh.project_registry import registry_dir
+from agent_mesh.core.human_contact import (
+    EMPTY_HUMAN_CONTACT_PROFILE_REVISION,
+    HUMAN_CONTACT_BINDINGS_SCHEMA,
+    MAX_BINDINGS_BYTES,
+    MAX_PROFILE_BYTES,
+    HumanContactError,
+    normalize_human_contact_binding,
+    normalize_human_contact_bindings,
+    normalize_human_contact_profile,
+    render_human_contact_bindings_toml,
+    render_human_contact_override_toml,
+    render_human_contact_profile_toml,
+)
+from agent_mesh.workbench_freshness import (
+    WorkbenchCodeError,
+    WorkbenchReaderParity,
+    require_workbench_reader_parity,
+    workbench_reader_parity_from_mapping,
+)
 
 
 SERVICE_LABEL = "dev.agent-mesh.workbench"
@@ -64,6 +84,19 @@ class WorkbenchServiceError(RuntimeError):
 
 class WorkbenchOwnershipError(WorkbenchServiceError):
     """Raised when Workbench ownership cannot be established safely."""
+
+
+class WorkbenchRuntimeParityError(WorkbenchOwnershipError):
+    """Raised before a canonical write when the pinned reader is not aligned."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        prefix, separator, _detail = message.partition(":")
+        self.code = (
+            prefix
+            if separator and prefix.startswith("WORKBENCH_READER_PARITY_")
+            else "WORKBENCH_READER_PARITY_INVALID"
+        )
 
 
 class WorkbenchOwnershipBusy(WorkbenchOwnershipError):
@@ -109,11 +142,18 @@ class WorkbenchServiceSpec:
     port: int
     python_executable: Path
     config_home: Path
+    reader_python_executable: Path | None = None
     ownership_generation: str = ""
     ownership_revision: int = 0
+    counts_store_id: str = ""
+    counts_recipient: str = ""
+    # Operation intent only, never persisted as service configuration. Resolve
+    # under the lifecycle lock against fresh metadata, not in the CLI process.
+    preserve_counts_selection: bool = field(default=False, repr=False, compare=False)
 
     @property
     def command(self) -> tuple[str, ...]:
+        _validate_service_counts(self)
         command = [
             str(self.python_executable),
             "-m",
@@ -135,9 +175,15 @@ class WorkbenchServiceSpec:
                 )
             command.extend(("--ownership-generation", self.ownership_generation))
             command.extend(("--ownership-revision", str(self.ownership_revision)))
+        if self.reader_python_executable is not None:
+            command.extend(("--reader-python", str(self.reader_python_executable)))
+        if self.counts_store_id:
+            command.extend(("--counts-store-id", self.counts_store_id,
+                            "--counts-recipient", self.counts_recipient))
         return tuple(command)
 
     def as_dict(self, *, platform_name: str, definition: Path) -> dict[str, Any]:
+        _validate_service_counts(self)
         package_root, source_checkout = installed_package_identity()
         return {
             "schema_version": SERVICE_SCHEMA_VERSION,
@@ -148,9 +194,16 @@ class WorkbenchServiceSpec:
             "host": self.host,
             "port": self.port,
             "python_executable": str(self.python_executable),
+            "reader_python_executable": (
+                str(self.reader_python_executable)
+                if self.reader_python_executable is not None
+                else ""
+            ),
             "config_home": str(self.config_home),
             "ownership_generation": self.ownership_generation,
             "ownership_revision": self.ownership_revision,
+            "counts_store_id": self.counts_store_id,
+            "counts_recipient": self.counts_recipient,
             "definition": str(definition),
         }
 
@@ -282,6 +335,7 @@ class WorkbenchOwnershipLease:
     lease_path: Path
     binding: WorkbenchOwnershipBinding
     operation: str
+    reader_parity: WorkbenchReaderParity | None = None
     _released: bool = False
 
     def is_current(self) -> bool:
@@ -559,6 +613,216 @@ def workbench_authority_root(
     if platform_value == "linux":
         return user_home / ".local" / "state" / "agent-mesh" / "workbench"
     return user_home / "AppData" / "Local" / "Agent Mesh" / "workbench"
+
+
+def _human_contact_profile_path(root: Path, profile_id: str) -> Path:
+    return root / "availability" / "profiles" / f"{profile_id}.toml"
+
+
+def _human_contact_bindings_path(root: Path) -> Path:
+    return root / "availability" / "bindings.toml"
+
+
+def _human_contact_override_path(root: Path, profile_id: str) -> Path:
+    return root / "availability" / "overrides" / f"{profile_id}.toml"
+
+
+def _parse_human_contact_toml(payload: bytes, *, label: str) -> dict[str, Any]:
+    try:
+        value = tomllib.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise HumanContactError(
+            "HUMAN_CONTACT_CONFIG_INVALID", f"{label} is not valid UTF-8 TOML"
+        ) from exc
+    if not isinstance(value, dict):
+        raise HumanContactError(
+            "HUMAN_CONTACT_CONFIG_INVALID", f"{label} must be a TOML table"
+        )
+    return value
+
+
+def _current_human_contact_profile(root: Path, profile_id: str) -> dict[str, Any] | None:
+    state, payload = _bounded_regular_file(
+        _human_contact_profile_path(root, profile_id), MAX_PROFILE_BYTES
+    )
+    if state == "missing":
+        return None
+    if state != "ok" or payload is None:
+        raise HumanContactError(
+            "HUMAN_CONTACT_CONFIG_INVALID", "current profile is invalid"
+        )
+    return normalize_human_contact_profile(
+        _parse_human_contact_toml(payload, label="current profile")
+    )
+
+
+def _current_human_contact_bindings(root: Path) -> list[dict[str, str]]:
+    state, payload = _bounded_regular_file(
+        _human_contact_bindings_path(root), MAX_BINDINGS_BYTES
+    )
+    if state == "missing":
+        return []
+    if state != "ok" or payload is None:
+        raise HumanContactError(
+            "HUMAN_CONTACT_CONFIG_INVALID", "current bindings are invalid"
+        )
+    parsed = _parse_human_contact_toml(payload, label="current bindings")
+    if parsed.get("schema") != HUMAN_CONTACT_BINDINGS_SCHEMA:
+        raise HumanContactError(
+            "HUMAN_CONTACT_CONFIG_INVALID", "current bindings schema is invalid"
+        )
+    return normalize_human_contact_bindings(parsed)
+
+
+def save_human_contact_profile(
+    profile: Mapping[str, Any],
+    binding_choices: Sequence[Mapping[str, Any]],
+    *,
+    expected_profile_revision: str,
+    eligibility_check: Callable[[str, str], bool],
+    direct_human: bool,
+    authority_root: Path | None = None,
+) -> dict[str, Any]:
+    """Commit one fail-closed D027 profile-and-bindings transaction.
+
+    The profile is replaced before bindings.  Readers validate the revision on
+    both sides, so interruption can yield only a transient/stable ``unknown``;
+    it cannot authorize a binding to unintended hours.
+    """
+
+    if not direct_human:
+        raise HumanContactError(
+            "HUMAN_CONTACT_AUTHORITY_INVALID", "profile writes require direct human authority"
+        )
+    normalized_profile = normalize_human_contact_profile(profile)
+    if not isinstance(binding_choices, Sequence) or len(binding_choices) > 512:
+        raise HumanContactError(
+            "HUMAN_CONTACT_CONFIG_INVALID", "binding choices must contain at most 512 items"
+        )
+    normalized_choices: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for index, raw in enumerate(binding_choices):
+        if not isinstance(raw, Mapping):
+            raise HumanContactError(
+                "HUMAN_CONTACT_CONFIG_INVALID", f"binding choice {index} must be an object"
+            )
+        unknown = set(raw) - {"store_id", "participant", "selected"}
+        if unknown:
+            raise HumanContactError(
+                "HUMAN_CONTACT_CONFIG_INVALID", "binding choice contains unknown fields"
+            )
+        if not isinstance(raw.get("selected"), bool):
+            raise HumanContactError(
+                "HUMAN_CONTACT_CONFIG_INVALID",
+                "binding choice selected must be boolean",
+            )
+        probe = {
+            "store_id": raw.get("store_id"),
+            "participant": raw.get("participant"),
+            "profile_id": normalized_profile["profile_id"],
+            "profile_revision": normalized_profile["revision"],
+            "bound_by": "direct-human",
+        }
+        normalized_probe = normalize_human_contact_binding(probe)
+        key = (normalized_probe["store_id"], normalized_probe["participant"])
+        if key in seen:
+            raise HumanContactError(
+                "HUMAN_CONTACT_CONFIG_INVALID", "binding choices must be unique"
+            )
+        seen.add(key)
+        normalized_choices.append(
+            {
+                **normalized_probe,
+                "selected": bool(raw["selected"]),
+            }
+        )
+
+    root = authority_root or workbench_authority_root()
+    with _private_advisory_lock(root, ".human-contact-lock.fd"):
+        current_profile = _current_human_contact_profile(
+            root, str(normalized_profile["profile_id"])
+        )
+        current_revision = (
+            str(current_profile["revision"])
+            if current_profile is not None
+            else EMPTY_HUMAN_CONTACT_PROFILE_REVISION
+        )
+        if expected_profile_revision != current_revision:
+            raise HumanContactError(
+                "HUMAN_CONTACT_PROFILE_CONFLICT", "profile changed since it was opened"
+            )
+        bindings = _current_human_contact_bindings(root)
+        by_key = {
+            (item["store_id"], item["participant"]): dict(item) for item in bindings
+        }
+        rebound: list[dict[str, str]] = []
+        stale: list[dict[str, str]] = []
+        rejected: list[dict[str, str]] = []
+        for choice in normalized_choices:
+            key = (str(choice["store_id"]), str(choice["participant"]))
+            eligible = bool(eligibility_check(key[0], key[1]))
+            if choice["selected"] and eligible:
+                replacement = {
+                    "store_id": key[0],
+                    "participant": key[1],
+                    "profile_id": str(normalized_profile["profile_id"]),
+                    "profile_revision": str(normalized_profile["revision"]),
+                    "bound_by": "direct-human",
+                }
+                by_key[key] = replacement
+                rebound.append({"store_id": key[0], "participant": key[1]})
+            else:
+                existing = by_key.get(key)
+                if existing is not None and existing["profile_id"] == normalized_profile["profile_id"]:
+                    stale.append({"store_id": key[0], "participant": key[1]})
+                if choice["selected"] and not eligible:
+                    rejected.append({"store_id": key[0], "participant": key[1]})
+        profile_payload = render_human_contact_profile_toml(normalized_profile)
+        bindings_payload = render_human_contact_bindings_toml(list(by_key.values()))
+        _atomic_write(
+            _human_contact_profile_path(root, str(normalized_profile["profile_id"])),
+            profile_payload,
+            mode=0o600,
+        )
+        _atomic_write(_human_contact_bindings_path(root), bindings_payload, mode=0o600)
+    return {
+        "schema": "agent-mesh.human-contact-profile-write.v1",
+        "profile_id": normalized_profile["profile_id"],
+        "profile_revision": normalized_profile["revision"],
+        "previous_profile_revision": current_revision,
+        "rebound": rebound,
+        "stale": stale,
+        "rejected": rejected,
+    }
+
+
+def save_human_contact_override(
+    override: Mapping[str, Any],
+    *,
+    direct_human: bool,
+    authority_root: Path | None = None,
+) -> dict[str, Any]:
+    """Write a bounded override without changing profile or binding revisions."""
+
+    if not direct_human:
+        raise HumanContactError(
+            "HUMAN_CONTACT_AUTHORITY_INVALID", "override writes require direct human authority"
+        )
+    payload = render_human_contact_override_toml(override)
+    profile_id = str(override.get("profile_id") or "")
+    root = authority_root or workbench_authority_root()
+    with _private_advisory_lock(root, ".human-contact-lock.fd"):
+        if _current_human_contact_profile(root, profile_id) is None:
+            raise HumanContactError(
+                "HUMAN_CONTACT_CONFIG_MISSING", "override profile is not configured"
+            )
+        _atomic_write(_human_contact_override_path(root, profile_id), payload, mode=0o600)
+    return {
+        "schema": "agent-mesh.human-contact-override-write.v1",
+        "profile_id": profile_id,
+        "status": str(override.get("status") or ""),
+        "expires_at": str(override.get("expires_at") or ""),
+    }
 
 
 def installed_package_identity(module_file: Path | None = None) -> tuple[Path, Path | None]:
@@ -880,7 +1144,7 @@ def _assert_no_symlink_components(path: Path) -> None:
 
 
 @contextmanager
-def _private_advisory_lock(root: Path, name: str) -> Iterator[int]:
+def _private_advisory_lock(root: Path, name: str, *, deadline_monotonic: float | None = None) -> Iterator[int]:
     """Use one stable OS-account lock while retaining the authority-root fd."""
 
     if fcntl is None:
@@ -901,6 +1165,8 @@ def _private_advisory_lock(root: Path, name: str) -> Iterator[int]:
     with _open_stable_user_lock_anchor() as (lock_anchor, lock_fd):
         try:
             for attempt in range(201):
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise WorkbenchOwnershipBusy("Workbench ownership lock exceeded its time bound")
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
@@ -909,10 +1175,16 @@ def _private_advisory_lock(root: Path, name: str) -> Iterator[int]:
                         raise WorkbenchOwnershipBusy(
                             "Workbench ownership lock exceeded its time bound"
                         )
-                    time.sleep(0.05)
+                    remaining = (deadline_monotonic - time.monotonic()
+                                 if deadline_monotonic is not None else 0.05)
+                    time.sleep(min(0.05, max(0, remaining)))
             try:
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise WorkbenchOwnershipBusy("Workbench ownership lock exceeded its time bound")
                 _ensure_authority_root(absolute_root)
                 with _open_private_directory(absolute_root) as root_fd:
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        raise WorkbenchOwnershipBusy("Workbench ownership lock exceeded its time bound")
                     transaction = _PrivateDirectoryTransaction(
                         root=absolute_root,
                         root_fd=root_fd,
@@ -1510,19 +1782,43 @@ def workbench_server_binding(
     )
 
 
+def require_workbench_write_reader_parity(
+    observation: WorkbenchReaderParity | None = None,
+) -> WorkbenchReaderParity:
+    """Verify write compatibility without acquiring or mutating ownership."""
+
+    try:
+        verified = require_workbench_reader_parity(observation)
+        if verified is None:
+            raise WorkbenchRuntimeParityError(
+                "WORKBENCH_READER_PARITY_UNAVAILABLE: write admission has no pinned "
+                "reader identity; restart or repair Workbench before writing canonical state"
+            )
+        return verified
+    except WorkbenchCodeError as exc:
+        raise WorkbenchRuntimeParityError(str(exc)) from exc
+
+
 def acquire_workbench_request_lease(
     binding: WorkbenchOwnershipBinding,
     *,
     operation: str,
+    require_reader_parity: bool = False,
     platform_name: str | None = None,
     authority_root: Path | None = None,
     _invocation_marker: Path | None = None,
     _invocation_envelope: dict[str, Any] | None = None,
+    _reader_parity: WorkbenchReaderParity | None = None,
 ) -> WorkbenchOwnershipLease:
     """Admit one project-backed request against the current ownership revision."""
 
     if not operation or len(operation.encode("utf-8")) > 256:
         raise WorkbenchOwnershipError("Workbench ownership operation is invalid")
+    verified_reader_parity: WorkbenchReaderParity | None = None
+    if require_reader_parity:
+        verified = require_workbench_write_reader_parity(_reader_parity)
+        if verified.required:
+            verified_reader_parity = verified
     platform_value = current_platform(platform_name)
     root = authority_root or workbench_authority_root(platform_value)
     with _ownership_lock(root):
@@ -1577,8 +1873,8 @@ def acquire_workbench_request_lease(
                 )
         leases = _ownership_leases_dir(root)
         _ensure_private_dir(leases)
-        entries = _bounded_directory_entries(leases, MAX_OWNERSHIP_LEASES, "ownership leases")
-        if len(entries) >= MAX_OWNERSHIP_LEASES:
+        active_leases = _active_ownership_leases(root)
+        if len(active_leases) >= MAX_OWNERSHIP_LEASES:
             raise WorkbenchOwnershipBusy("Workbench ownership lease capacity is busy")
         token = secrets.token_urlsafe(24)
         lease_path = leases / f"{os.getpid()}-{token}.json"
@@ -1597,6 +1893,7 @@ def acquire_workbench_request_lease(
             lease_path=lease_path,
             binding=binding,
             operation=operation,
+            reader_parity=verified_reader_parity,
         )
 
 
@@ -1626,7 +1923,10 @@ def begin_workbench_invocation(
         "parent_pid": os.getpid(),
         "issued_at": now,
         "expires_at": now + ttl_seconds,
+        "reader_parity_required": lease.reader_parity is not None,
     }
+    if lease.reader_parity is not None:
+        payload["reader_parity"] = lease.reader_parity.as_invocation_dict()
     envelope = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     if len(envelope.encode("utf-8")) > MAX_INVOCATION_ENVELOPE_BYTES:
         raise WorkbenchOwnershipError("Workbench invocation envelope exceeds its byte bound")
@@ -1663,6 +1963,39 @@ def workbench_invocation_append_lease(
     raw_envelope: str | None = None,
 ) -> Iterator[Callable[[], None]]:
     """Revalidate a Workbench child envelope around one canonical append."""
+
+    with _workbench_invocation_lease(config, event, raw_envelope=raw_envelope) as authorize:
+        yield authorize
+
+
+@contextmanager
+def workbench_invocation_recovery_lease(
+    config: Any,
+    *,
+    events_path: Path,
+    journal_dir: Path,
+    raw_envelope: str,
+) -> Iterator[None]:
+    """Gate recovery without granting or changing a child's append marker."""
+
+    if (
+        events_path.resolve() != config.events_path.resolve()
+        or journal_dir.resolve() != config.agent_dir.resolve()
+    ):
+        raise WorkbenchOwnershipError("Workbench recovery target does not match its repository")
+    with _workbench_invocation_lease(config, raw_envelope=raw_envelope, recovery_only=True):
+        yield
+
+
+@contextmanager
+def _workbench_invocation_lease(
+    config: Any,
+    event: Any | None = None,
+    *,
+    raw_envelope: str | None = None,
+    recovery_only: bool = False,
+) -> Iterator[Callable[[], None]]:
+    """Validate the shared child identity, parity and ownership envelope."""
 
     raw = (
         os.environ.get(WORKBENCH_INVOCATION_ENV, "")
@@ -1731,8 +2064,30 @@ def workbench_invocation_append_lease(
         or any(marker_value.get(key) != item for key, item in value.items())
     ):
         raise WorkbenchOwnershipError("Workbench invocation marker is unavailable")
+    raw_reader_parity = value.get("reader_parity")
+    reader_parity_required = value.get("reader_parity_required")
+    if not isinstance(reader_parity_required, bool):
+        raise WorkbenchRuntimeParityError("Workbench reader parity requirement is invalid")
+    verified_reader_parity: WorkbenchReaderParity | None = None
+    if raw_reader_parity is None:
+        if reader_parity_required:
+            raise WorkbenchRuntimeParityError(
+                "WORKBENCH_READER_PARITY_UNAVAILABLE: a Workbench child has no marker-bound "
+                "reader identity"
+            )
+    elif not isinstance(raw_reader_parity, dict):
+        raise WorkbenchRuntimeParityError("Workbench reader parity marker is invalid")
+    else:
+        if not reader_parity_required:
+            raise WorkbenchRuntimeParityError(
+                "Workbench reader parity marker is present without a required gate"
+            )
+        try:
+            verified_reader_parity = workbench_reader_parity_from_mapping(raw_reader_parity)
+        except WorkbenchCodeError as exc:
+            raise WorkbenchRuntimeParityError(str(exc)) from exc
     event_run_id: str | None = None
-    if value["operation"] == "dispatch.cancel":
+    if not recovery_only and value["operation"] == "dispatch.cancel":
         payload = getattr(event, "payload", None)
         event_run_id = payload.get("run_id") if isinstance(payload, dict) else None
         if (
@@ -1743,7 +2098,11 @@ def workbench_invocation_append_lease(
             raise WorkbenchOwnershipError(
                 "Workbench dispatch cancellation event does not match its bound run"
             )
-    elif value["operation"] == "dispatch.run" and event_kind == "review_assurance_recorded":
+    elif (
+        not recovery_only
+        and value["operation"] == "dispatch.run"
+        and event_kind == "review_assurance_recorded"
+    ):
         payload = getattr(event, "payload", None)
         event_run_id = payload.get("attempt_id") if isinstance(payload, dict) else None
         if (
@@ -1757,18 +2116,28 @@ def workbench_invocation_append_lease(
     lease = acquire_workbench_request_lease(
         binding,
         operation=f"append:{value['operation']}",
+        require_reader_parity=verified_reader_parity is not None,
         authority_root=root,
         _invocation_marker=marker,
         _invocation_envelope=value,
+        _reader_parity=verified_reader_parity,
     )
     if lease.binding.ownership_revision != revision:
         lease.release()
         raise WorkbenchOwnershipError("Workbench invocation ownership revision changed")
+    if recovery_only:
+        try:
+            yield lambda: None
+        finally:
+            lease.release()
+        return
     run_id = str(getattr(event, "entity_id", ""))
     append_authorized = False
 
     def authorize_append() -> None:
         nonlocal append_authorized
+        if lease.reader_parity is not None:
+            require_workbench_write_reader_parity(lease.reader_parity)
         if append_authorized:
             return
         if value["operation"] == "dispatch.cancel":
@@ -1933,8 +2302,11 @@ def make_service_spec(
     host: str,
     port: int,
     python_executable: Path | None = None,
+    reader_python_executable: Path | None = None,
     config_home: Path | None = None,
     platform_name: str | None = None,
+    counts_store_id: str | None = None,
+    counts_recipient: str | None = None,
 ) -> WorkbenchServiceSpec:
     platform_value = current_platform(platform_name)
     host_value = host.strip()
@@ -1949,15 +2321,107 @@ def make_service_spec(
         pythonw = executable.with_name("pythonw.exe")
         if pythonw.exists():
             executable = pythonw
+    reader_executable: Path | None = None
+    if reader_python_executable is not None:
+        requested_reader = reader_python_executable.expanduser()
+        reader_executable = Path(os.path.abspath(requested_reader))
+        if not reader_executable.is_file() or not os.access(reader_executable, os.X_OK):
+            raise WorkbenchServiceError(
+                "Workbench machine-reader Python must be an executable file"
+            )
     if not (1 <= int(port) <= 65535):
         raise WorkbenchServiceError("Workbench service port must be between 1 and 65535")
-    return WorkbenchServiceSpec(
+    if (counts_store_id is None) != (counts_recipient is None):
+        raise WorkbenchServiceError("counts mode requires both store and recipient selectors")
+    spec = WorkbenchServiceSpec(
         repo=repo.expanduser().resolve(),
         host=host_value,
         port=int(port),
         python_executable=executable,
         config_home=(config_home or registry_dir()).expanduser().absolute(),
+        reader_python_executable=reader_executable,
+        counts_store_id=counts_store_id if counts_store_id is not None else "",
+        counts_recipient=counts_recipient if counts_recipient is not None else "",
+        preserve_counts_selection=counts_store_id is None,
     )
+    _validate_service_counts(spec)
+    return spec
+
+
+def _counts_config(repo: Path) -> Any:
+    from agent_mesh.config import ConfigError, DEFAULT_CONFIG_NAME, load_config
+
+    try:
+        root = repo.resolve()
+        if not (root / ".agent-mesh" / DEFAULT_CONFIG_NAME).is_file():
+            raise ValueError("the exact project configuration is unavailable")
+        config = load_config(root)
+        if config.project_root.resolve() != root:
+            raise ValueError("configuration does not belong to the exact anchor repository")
+        return config
+    except (OSError, ValueError, TypeError, ConfigError) as exc:
+        raise WorkbenchServiceError(f"cannot confirm counts anchor configuration: {exc}") from exc
+
+
+def _metadata_counts(metadata: Mapping[str, Any]) -> tuple[str, str]:
+    from agent_mesh.config import STORE_ID_RE
+
+    has_store = "counts_store_id" in metadata
+    has_recipient = "counts_recipient" in metadata
+    if has_store != has_recipient:
+        raise WorkbenchServiceError("managed counts metadata has a partial selection")
+    store = metadata.get("counts_store_id", "")
+    recipient = metadata.get("counts_recipient", "")
+    if (type(store) is not str or type(recipient) is not str
+            or bool(store) != bool(recipient)
+            or (store and (STORE_ID_RE.fullmatch(store) is None
+                           or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", recipient) is None))):
+        raise WorkbenchServiceError("managed counts selection is invalid")
+    return store, recipient
+
+
+def _validate_service_counts(spec: WorkbenchServiceSpec) -> None:
+    store, recipient = _metadata_counts({
+        "counts_store_id": spec.counts_store_id,
+        "counts_recipient": spec.counts_recipient,
+    })
+    if store:
+        config = _counts_config(spec.repo)
+        if store != config.store_id or recipient not in config.participants:
+            raise WorkbenchServiceError("counts selection does not match the anchor store and participant")
+
+
+def _resolve_service_counts(spec: WorkbenchServiceSpec) -> WorkbenchServiceSpec:
+    """Resolve omitted selection only while the caller holds the transition lock."""
+    if not spec.preserve_counts_selection:
+        _validate_service_counts(spec)
+        return spec
+    metadata = _read_metadata()
+    if metadata is None:
+        if _path_present(service_metadata_path()):
+            raise WorkbenchServiceError("cannot preserve counts from invalid service metadata; explicitly select or disable counts")
+        return replace(spec, preserve_counts_selection=False)
+    store, recipient = _metadata_counts(metadata)
+    if not store:
+        return replace(spec, preserve_counts_selection=False)
+    prior_repo, prior_home = metadata.get("repo"), metadata.get("config_home")
+    if (type(prior_repo) is not str or not prior_repo or type(prior_home) is not str
+            or not prior_home or not Path(prior_repo).is_absolute()
+            or Path(prior_repo) != Path(prior_repo).resolve()
+            or not Path(prior_home).is_absolute()):
+        raise WorkbenchServiceError("selected service metadata has an invalid anchor")
+    if (Path(prior_repo).resolve() != spec.repo.resolve()
+            or Path(prior_home).resolve() != spec.config_home.resolve()):
+        return replace(spec, preserve_counts_selection=False)
+    config = _counts_config(spec.repo)
+    if config.store_id != store:
+        # A replaced store at the same path must never inherit a previous
+        # store's recipient, even if that recipient happens to exist there.
+        return replace(spec, preserve_counts_selection=False)
+    selected = replace(spec, counts_store_id=store, counts_recipient=recipient,
+                       preserve_counts_selection=False)
+    _validate_service_counts(selected)
+    return selected
 
 
 def service_definition_path(
@@ -2000,7 +2464,7 @@ def render_launch_agent(spec: WorkbenchServiceSpec) -> bytes:
                 "SockType": "stream",
             }
         },
-        "ProcessType": "Background",
+        "ProcessType": "Interactive",
         "ThrottleInterval": 10,
         "WorkingDirectory": str(spec.repo),
         "StandardOutPath": str(log_dir / "workbench.log"),
@@ -2103,6 +2567,19 @@ def render_windows_task(spec: WorkbenchServiceSpec, *, user_id: str) -> str:
 '''
 
 
+def validate_workbench_service_selection(
+    spec: WorkbenchServiceSpec,
+    *,
+    platform_name: str | None = None,
+    authority_root: Path | None = None,
+) -> None:
+    """Refuse invalid retained selection before CLI registration or quiescence."""
+    platform_value = current_platform(platform_name)
+    root = authority_root or workbench_authority_root(platform_value)
+    with _transition_lock(root):
+        _resolve_service_counts(spec)
+
+
 def install_workbench_service(
     spec: WorkbenchServiceSpec,
     *,
@@ -2114,6 +2591,9 @@ def install_workbench_service(
     platform_value = current_platform(platform_name)
     _require_d015_activation_platform(platform_value)
     root = authority_root or workbench_authority_root(platform_value)
+    # Validate the fresh selection before quiescing an existing generation.
+    # Resolve again below: another lifecycle operation may win between locks.
+    validate_workbench_service_selection(spec, platform_name=platform_value, authority_root=root)
     claim = _quiesce_generation_change(
         root,
         drain_seconds=OWNERSHIP_DRAIN_SECONDS,
@@ -2122,7 +2602,7 @@ def install_workbench_service(
         with _transition_lock(root, quiesce_claim=claim):
             if claim is not None:
                 _require_quiesce_drained(root, claim)
-            result = _install_workbench_service_locked(
+            configured = _install_workbench_service_locked(
                 spec,
                 platform_name=platform_value,
                 repair=repair,
@@ -2131,11 +2611,25 @@ def install_workbench_service(
             )
             if claim is not None:
                 _clear_quiesce(root, claim)
-            return result
     except BaseException:
         if claim is not None:
             _clear_quiesce(root, claim, best_effort=True)
         raise
+    status = workbench_service_status(
+        platform_name=platform_value,
+        authority_root=root,
+    )
+    observed = status.ownership
+    if (
+        observed is None
+        or observed.mode != "configured"
+        or observed.generation != configured.generation
+        or observed.ownership_revision != configured.ownership_revision
+    ):
+        raise WorkbenchOwnershipError(
+            "Workbench ownership changed during install health observation"
+        )
+    return status
 
 
 def _install_workbench_service_locked(
@@ -2145,10 +2639,11 @@ def _install_workbench_service_locked(
     repair: bool,
     authority_root: Path,
     direct_human_reactivation: bool,
-) -> WorkbenchServiceStatus:
+) -> WorkbenchOwnershipRecord:
     """Install while the caller retains the operation-scoped transition lock."""
 
     platform_value = platform_name
+    spec = _resolve_service_counts(spec)
     spec = begin_managed_activation(
         spec,
         platform_name=platform_value,
@@ -2178,7 +2673,7 @@ def _install_workbench_service_locked(
         _run(("schtasks.exe", "/Create", "/TN", WINDOWS_TASK, "/XML", str(definition), "/F"))
 
     _write_metadata(spec.as_dict(platform_name=platform_value, definition=definition))
-    complete_managed_activation(
+    configured = complete_managed_activation(
         spec.ownership_generation,
         expected_revision=spec.ownership_revision,
         platform_name=platform_value,
@@ -2197,10 +2692,7 @@ def _install_workbench_service_locked(
         _run(("systemctl", "--user", "restart", SYSTEMD_UNIT))
     else:
         _run(("schtasks.exe", "/Run", "/TN", WINDOWS_TASK))
-    return workbench_service_status(
-        platform_name=platform_value,
-        authority_root=authority_root,
-    )
+    return configured
 
 
 def start_workbench_service(
@@ -2213,11 +2705,26 @@ def start_workbench_service(
     _require_d015_activation_platform(platform_value)
     root = authority_root or workbench_authority_root(platform_value)
     with _transition_lock(root):
-        return _start_workbench_service_locked(
+        generation, revision = _start_workbench_service_locked(
             platform_name=platform_value,
             authority_root=root,
             direct_human_reactivation=direct_human_reactivation,
         )
+    status = workbench_service_status(
+        platform_name=platform_value,
+        authority_root=root,
+    )
+    observed = status.ownership
+    if (
+        observed is None
+        or observed.mode != "configured"
+        or observed.generation != generation
+        or observed.ownership_revision != revision
+    ):
+        raise WorkbenchOwnershipError(
+            "Workbench ownership changed during start health observation"
+        )
+    return status
 
 
 def _start_workbench_service_locked(
@@ -2225,7 +2732,7 @@ def _start_workbench_service_locked(
     platform_name: str,
     authority_root: Path,
     direct_human_reactivation: bool,
-) -> WorkbenchServiceStatus:
+) -> tuple[str, int]:
     platform_value = platform_name
     authority = managed_workbench_authority(
         platform_name=platform_value,
@@ -2245,13 +2752,14 @@ def _start_workbench_service_locked(
                 "Workbench service cannot be started after relinquishment without valid metadata; "
                 "run service install"
             )
-        return _install_workbench_service_locked(
+        configured = _install_workbench_service_locked(
             spec,
             platform_name=platform_value,
             repair=False,
             authority_root=authority_root,
             direct_human_reactivation=direct_human_reactivation,
         )
+        return configured.generation, configured.ownership_revision
     if authority.mode != "configured":
         raise WorkbenchOwnershipError(
             "Workbench ownership is not configured; run service install or service repair"
@@ -2259,6 +2767,13 @@ def _start_workbench_service_locked(
     definition = service_definition_path(platform_value)
     if not definition.exists() and platform_value != "win32":
         raise WorkbenchServiceError("Workbench service is not installed")
+    _start_configured_workbench_service_locked(platform_value, definition)
+    return authority.generation, authority.ownership_revision
+
+
+def _start_configured_workbench_service_locked(platform_value: str, definition: Path) -> None:
+    """Run the native start action; callers choose when to observe managed health."""
+
     if platform_value == "darwin":
         domain = _launchd_domain()
         loaded = _run(
@@ -2273,10 +2788,6 @@ def _start_workbench_service_locked(
         _run(("systemctl", "--user", "start", SYSTEMD_UNIT))
     else:
         _run(("schtasks.exe", "/Run", "/TN", WINDOWS_TASK))
-    return workbench_service_status(
-        platform_name=platform_value,
-        authority_root=authority_root,
-    )
 
 
 def restart_workbench_service(
@@ -2288,17 +2799,32 @@ def restart_workbench_service(
     _require_d015_activation_platform(platform_value)
     root = authority_root or workbench_authority_root(platform_value)
     with _transition_lock(root):
-        return _restart_workbench_service_locked(
+        authority = _restart_workbench_service_locked(
             platform_name=platform_value,
             authority_root=root,
         )
+    status = workbench_service_status(
+        platform_name=platform_value,
+        authority_root=root,
+    )
+    observed = status.ownership
+    if (
+        observed is None
+        or observed.mode != "configured"
+        or observed.generation != authority.generation
+        or observed.ownership_revision != authority.ownership_revision
+    ):
+        raise WorkbenchOwnershipError(
+            "Workbench ownership changed during restart health observation"
+        )
+    return status
 
 
 def _restart_workbench_service_locked(
     *,
     platform_name: str,
     authority_root: Path,
-) -> WorkbenchServiceStatus:
+) -> ManagedWorkbenchAuthority:
     platform_value = platform_name
     authority = managed_workbench_authority(
         platform_name=platform_value,
@@ -2316,21 +2842,30 @@ def _restart_workbench_service_locked(
             check=False,
         )
         if result.returncode != 0:
-            return _start_workbench_service_locked(
+            fallback_authority = managed_workbench_authority(
                 platform_name=platform_value,
                 authority_root=authority_root,
-                direct_human_reactivation=False,
+                include_health=False,
             )
+            if (
+                fallback_authority.mode != "configured"
+                or fallback_authority.generation != authority.generation
+                or fallback_authority.ownership_revision != authority.ownership_revision
+            ):
+                raise WorkbenchOwnershipError(
+                    "Workbench ownership changed before restart fallback"
+                )
+            definition = service_definition_path(platform_value)
+            if not definition.exists():
+                raise WorkbenchServiceError("Workbench service is not installed")
+            _start_configured_workbench_service_locked(platform_value, definition)
     elif platform_value == "linux":
         _require_systemd_user()
         _run(("systemctl", "--user", "restart", SYSTEMD_UNIT))
     else:
         _run(("schtasks.exe", "/End", "/TN", WINDOWS_TASK), check=False)
         _run(("schtasks.exe", "/Run", "/TN", WINDOWS_TASK))
-    return workbench_service_status(
-        platform_name=platform_value,
-        authority_root=authority_root,
-    )
+    return authority
 
 
 def relinquish_workbench_service(
@@ -2420,6 +2955,7 @@ def _service_spec_from_metadata(
     host = metadata.get("host")
     port = metadata.get("port")
     executable = metadata.get("python_executable")
+    reader_executable = metadata.get("reader_python_executable", "")
     config_home = metadata.get("config_home")
     if (
         not isinstance(repo, str)
@@ -2432,16 +2968,29 @@ def _service_spec_from_metadata(
         or not executable
         or not isinstance(config_home, str)
         or not config_home
+        or not isinstance(reader_executable, str)
     ):
         return None
     try:
+        counts_store_id, counts_recipient = _metadata_counts(metadata)
+        if counts_store_id and (
+            not Path(repo).is_absolute()
+            or Path(repo) != Path(repo).resolve()
+            or not Path(config_home).is_absolute()
+        ):
+            return None
         return make_service_spec(
             repo=Path(repo),
             host=host,
             port=port,
             python_executable=Path(executable),
+            reader_python_executable=(
+                Path(reader_executable) if reader_executable else None
+            ),
             config_home=Path(config_home),
             platform_name=platform_name,
+            counts_store_id=counts_store_id,
+            counts_recipient=counts_recipient,
         )
     except (OSError, ValueError, WorkbenchServiceError):
         return None
@@ -3351,16 +3900,43 @@ def _validated_public_identity(
     ):
         return None
     allowed: dict[str, str | int] = {}
-    for key in ("mode", "package_root", "source_checkout", "anchor_repository", "endpoint"):
+    for key in (
+        "mode",
+        "package_root",
+        "source_checkout",
+        "anchor_repository",
+        "endpoint",
+        "python_executable",
+    ):
         item = value.get(key)
         if isinstance(item, str) and item.strip() and len(item) <= 4096:
             allowed[key] = item
+    for key in ("package_version", "projection_version"):
+        item = value.get(key)
+        if isinstance(item, str) and item.strip() and len(item) <= 128:
+            allowed[key] = item
+    code_fingerprint = value.get("code_fingerprint")
+    if isinstance(code_fingerprint, str) and re.fullmatch(
+        r"[0-9a-f]{64}", code_fingerprint
+    ):
+        allowed["code_fingerprint"] = code_fingerprint
     port = value.get("port")
     if isinstance(port, int) and 1 <= port <= 65535:
         allowed["port"] = port
     allowed["ownership_generation"] = expected_generation
     allowed["ownership_revision"] = expected_revision
-    return allowed if allowed.get("mode") == "managed" else None
+    required_runtime_fields = {
+        "mode",
+        "package_version",
+        "package_root",
+        "projection_version",
+        "code_fingerprint",
+        "python_executable",
+        "endpoint",
+        "ownership_generation",
+        "ownership_revision",
+    }
+    return allowed if required_runtime_fields.issubset(allowed) else None
 
 
 def _bounded_health_payload(response: Any) -> Any:

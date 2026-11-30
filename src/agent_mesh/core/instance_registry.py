@@ -20,6 +20,7 @@ from agent_mesh.core.agent_instances import (
     plan_runtime_identity,
     reduce_agent_instances,
     reset_agent_instance,
+    resolve_agent_instance_from_records,
     selected_agent_instance,
     suspend_agent_instance,
 )
@@ -40,6 +41,34 @@ class ResolvedRuntimeIdentity:
     action: str
     resumable: bool
     one_shot: bool
+
+
+def preflight_dispatch_registrar(
+    config: AgentMeshConfig,
+    *,
+    registrar: str,
+) -> str:
+    """Resolve and validate dispatch authority without appending canonical state."""
+
+    records = read_event_records(config.events_path)
+    instances = reduce_agent_instances(records)
+    selected = selected_agent_instance()
+    parent_instance_id = ""
+    if selected:
+        parent = resolve_agent_instance_from_records(records, selected)
+        if parent is None or parent.status != "active":
+            raise AgentInstanceError("AGENT_INSTANCE_DISPATCHER_BINDING_REQUIRED")
+        if parent.participant != registrar:
+            raise AgentInstanceError("AGENT_INSTANCE_DISPATCHER_ACTOR_MISMATCH")
+        parent_instance_id = parent.id
+    return _validate_registrar(
+        config,
+        instances.values(),
+        registrar=registrar,
+        registration_origin="dispatch",
+        parent_instance_id=parent_instance_id,
+        originating_run_id="authority-preflight",
+    )
 
 
 def preflight_runtime_identity(

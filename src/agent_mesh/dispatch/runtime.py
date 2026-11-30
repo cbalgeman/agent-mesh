@@ -13,14 +13,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import pty
 import queue
 import re
-import select
 import stat
 import subprocess
 import tempfile
-import termios
 import threading
 import time
 import tomllib
@@ -42,10 +39,14 @@ from agent_mesh.core.agent_instances import (
     reduce_agent_instances,
     scoped_reference_digest,
 )
+from agent_mesh.core.native_attribution import (
+    NativeAttributionError,
+    build_native_attribution,
+)
 from agent_mesh.store.read_model import open_read_model
 
 from .adapters import AgentRuntimeAdapter
-from .process_io import run_bounded_process
+from .process_io import BoundedProcessResult, run_bounded_process, spawn_bounded_pty
 from .types import AgentLaunchResult, AgentLaunchSpec, AgentRunRequest
 
 
@@ -53,7 +54,6 @@ DEFAULT_CODEX_BINARY = "/Applications/Codex.app/Contents/Resources/codex"
 CODEX_APP_SERVER_PROTOCOL = "codex-app-server-v2"
 CODEX_APP_SERVER_CLIENT_NAME = "agent-mesh"
 CODEX_MANAGED_HOME_VERSION = "v1"
-SUPPORTED_CODEX_APP_SERVER_VERSIONS = frozenset({"0.147.0", "0.153.4"})
 MAX_APP_SERVER_LINE_CHARS = 4 * 1024 * 1024
 MAX_APP_SERVER_STDERR_CHARS = 64 * 1024
 MAX_APP_SERVER_PENDING_MESSAGES = 2048
@@ -190,6 +190,15 @@ class _PreparedCodexSession:
 
 
 @dataclass(frozen=True)
+class _NativeTurnResult:
+    status: str
+    stdout: str
+    error_message: str
+    turn_id: str = field(repr=False, compare=False)
+    response_ids: tuple[str, ...] = field(default=(), repr=False, compare=False)
+
+
+@dataclass(frozen=True)
 class _CodexRuntimeConfig:
     binary: str
     version: str
@@ -227,7 +236,7 @@ class _CodexAppServerClient:
         environment: dict[str, str],
         child_instance_handle: str = "",
     ) -> None:
-        launch_spec = _finalize_identity_boundary(
+        launch_spec = finalize_launch_spec(
             AgentLaunchSpec(
                 argv=_codex_app_server_argv(binary),
                 cwd=cwd,
@@ -296,9 +305,9 @@ class _CodexAppServerClient:
                     "name": CODEX_APP_SERVER_CLIENT_NAME,
                     "version": "0.4",
                 },
-                # Supported Codex app-server versions gate the isolation-bearing
-                # ``dynamicTools`` and ``environments`` thread fields behind this
-                # negotiated API.
+                # The generated-schema preflight proves that the initialization
+                # capability and isolation-bearing thread fields exist before
+                # this negotiated API is used.
                 # Opting in permits those explicit empty values; it does not
                 # enable any experimental feature or invoke another method.
                 "capabilities": {"experimentalApi": True},
@@ -426,7 +435,7 @@ class _CodexAppServerClient:
         prompt: str,
         client_user_message_id: str,
         deadline: float,
-    ) -> tuple[str, str, str]:
+    ) -> _NativeTurnResult:
         result = self.request(
             "turn/start",
             {
@@ -443,6 +452,7 @@ class _CodexAppServerClient:
             raise CodexAppServerError("CODEX_APP_SERVER_TURN_START_INVALID")
 
         last_agent_message = ""
+        response_ids: list[str] = []
         while True:
             message = self._next_message(deadline=deadline)
             if "id" in message and "method" in message:
@@ -459,6 +469,9 @@ class _CodexAppServerClient:
                     text = item.get("text")
                     if isinstance(text, str):
                         last_agent_message = text
+                    response_id = item.get("id")
+                    if isinstance(response_id, str) and response_id and response_id not in response_ids:
+                        response_ids.append(response_id)
                 continue
             if method != "turn/completed":
                 continue
@@ -472,6 +485,13 @@ class _CodexAppServerClient:
                         text = item.get("text")
                         if isinstance(text, str):
                             last_agent_message = text
+                        response_id = item.get("id")
+                        if (
+                            isinstance(response_id, str)
+                            and response_id
+                            and response_id not in response_ids
+                        ):
+                            response_ids.append(response_id)
             status = completed_turn.get("status")
             if (
                 not isinstance(status, str)
@@ -479,8 +499,14 @@ class _CodexAppServerClient:
             ):
                 raise CodexAppServerError("CODEX_APP_SERVER_TURN_COMPLETION_INVALID")
             error = completed_turn.get("error")
-            return status, last_agent_message, (
-                "CODEX_APP_SERVER_TURN_ERROR" if error is not None else ""
+            return _NativeTurnResult(
+                status=status,
+                stdout=last_agent_message,
+                error_message=(
+                    "CODEX_APP_SERVER_TURN_ERROR" if error is not None else ""
+                ),
+                turn_id=turn_id,
+                response_ids=tuple(response_ids),
             )
 
     def request(
@@ -872,7 +898,7 @@ class AgentProcessLauncher:
     """Run sanitized agent launch specs and return privacy-safe execution results."""
 
     def launch(self, spec: AgentLaunchSpec) -> AgentLaunchResult:
-        spec = _finalize_identity_boundary(spec)
+        spec = finalize_launch_spec(spec)
         started = time.monotonic()
         metadata = {
             **spec.metadata,
@@ -929,98 +955,44 @@ class AgentProcessLauncher:
         metadata: dict[str, object],
         started: float,
     ) -> AgentLaunchResult:
-        master_fd, slave_fd = pty.openpty()
         try:
-            attrs = termios.tcgetattr(slave_fd)
-            attrs[3] = attrs[3] & ~termios.ECHO
-            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
-            try:
-                proc = subprocess.Popen(
-                    spec.argv,
-                    cwd=spec.cwd,
-                    env=spec.environment,
-                    stdin=subprocess.PIPE,
-                    stdout=slave_fd,
-                    stderr=slave_fd,
-                    close_fds=True,
-                )
-            except OSError as exc:
-                os.close(master_fd)
-                return AgentLaunchResult(
-                    status="launch_error",
-                    exit_code=None,
-                    stdout="",
-                    stderr=str(exc),
-                    duration_seconds=time.monotonic() - started,
-                    metadata=metadata,
-                )
-        finally:
-            os.close(slave_fd)
-
-        chunks: list[bytes] = []
-        timed_out = False
-        deadline = started + spec.timeout_seconds
+            process = spawn_bounded_pty(
+                tuple(spec.argv),
+                cwd=spec.cwd,
+                environment=spec.environment or {},
+                timeout_seconds=spec.timeout_seconds,
+                output_limit=MAX_AGENT_PROCESS_STDOUT_BYTES,
+            )
+        except OSError as exc:
+            return AgentLaunchResult(
+                status="launch_error",
+                exit_code=None,
+                stderr=str(exc),
+                duration_seconds=time.monotonic() - started,
+                metadata=metadata,
+            )
         stdin_bytes = spec.stdin_text.encode("utf-8")
-        stdin_offset = 0
-        stdin_fd: int | None = None
-        if proc.stdin is not None:
-            stdin_fd = proc.stdin.fileno()
-            os.set_blocking(stdin_fd, False)
+        offset = 0
         try:
-            while True:
-                now = time.monotonic()
-                if now >= deadline and proc.poll() is None:
-                    timed_out = True
-                    proc.kill()
-                    proc.wait(timeout=1)
-                if stdin_fd is not None and stdin_offset >= len(stdin_bytes):
-                    proc.stdin.close()  # type: ignore[union-attr]
-                    stdin_fd = None
-                timeout = max(0.0, min(0.05, deadline - now))
-                write_fds = [stdin_fd] if stdin_fd is not None and proc.poll() is None else []
-                readable, writable, _ = select.select([master_fd], write_fds, [], timeout)
-                if stdin_fd is not None and stdin_fd in writable:
-                    try:
-                        written = os.write(
-                            stdin_fd, stdin_bytes[stdin_offset : stdin_offset + 65536]
-                        )
-                    except OSError:
-                        proc.stdin.close()  # type: ignore[union-attr]
-                        stdin_fd = None
-                    else:
-                        stdin_offset += written
-                if readable:
-                    try:
-                        chunk = os.read(master_fd, 4096)
-                    except OSError:
-                        chunk = b""
-                    if chunk:
-                        chunks.append(chunk)
-                if proc.poll() is not None:
-                    while True:
-                        readable, _, _ = select.select([master_fd], [], [], 0)
-                        if not readable:
-                            break
-                        try:
-                            chunk = os.read(master_fd, 4096)
-                        except OSError:
-                            break
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                    break
-        finally:
-            if stdin_fd is not None and proc.stdin is not None:
-                proc.stdin.close()
-            os.close(master_fd)
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=1)
+            while offset < len(stdin_bytes):
+                offset += process.write(stdin_bytes[offset:])
+            process.close()
+            result = process.finish()
+        except TimeoutError:
+            process.abort()
+            result = BoundedProcessResult(None, b"", b"", "timeout")
+        except Exception:
+            process.abort()
+            result = BoundedProcessResult(None, b"", b"", "launch_error")
 
         return AgentLaunchResult(
-            status="timeout" if timed_out else ("completed" if proc.returncode == 0 else "failed"),
-            exit_code=None if timed_out else proc.returncode,
-            stdout=b"".join(chunks).decode("utf-8", errors="replace"),
+            status=(
+                "timeout" if result.status == "timeout"
+                else "launch_error" if result.status == "launch_error"
+                else "completed" if result.returncode == 0 else "failed"
+            ),
+            exit_code=result.returncode,
+            stdout=result.stdout.decode("utf-8", errors="replace"),
             stderr="",
             duration_seconds=time.monotonic() - started,
             metadata=metadata,
@@ -1073,12 +1045,12 @@ def _runtime_workstream(request: AgentRunRequest) -> str:
 
 
 class CodexCliRuntimeAdapter(AgentRuntimeAdapter):
-    """Launch either one-shot Codex exec or exact resumable app-server sessions.
+    """Launch either one-shot Codex exec or contract-verified resumable sessions.
 
-    One-shot profiles retain the established ephemeral PTY path. Exact resumable profiles discover
+    One-shot profiles retain the established ephemeral PTY path. Resumable profiles discover
     or create the provider thread during the trusted handshake and retain its raw identifier only
-    in private adapter memory. Supported Codex versions materialize a new persisted thread at its
-    first turn, so that turn uses the same child-bound app-server that created it; later turns
+    in private adapter memory. A contract-compatible Codex runtime materializes a new persisted
+    thread at its first turn, so that turn uses the same child-bound app-server that created it; later turns
     resume it through a fresh child-bound app-server over stdio.
     """
 
@@ -1315,7 +1287,7 @@ class CodexCliRuntimeAdapter(AgentRuntimeAdapter):
                         )
                     except CodexAppServerTimeout:
                         return observation_pending()
-                    if prior_turn is None or prior_turn[0] != "inProgress":
+                    if prior_turn is None or prior_turn.status != "inProgress":
                         break
                     if time.monotonic() >= recovery_deadline:
                         return observation_pending()
@@ -1329,38 +1301,77 @@ class CodexCliRuntimeAdapter(AgentRuntimeAdapter):
                 # the wire. Preserve the canonical lease for same-run
                 # observation instead of authorizing a replacement turn.
                 turn_submission_attempted = True
-                status, stdout, error_message = client.run_turn(
+                turn_result = client.run_turn(
                     prepared.thread_id,
                     prompt=self._actual_prompt(config, request),
                     client_user_message_id=request.run_id,
                     deadline=deadline,
                 )
             else:
-                status, stdout, error_message = prior_turn
+                turn_result = prior_turn
+            status = turn_result.status
+            stdout = turn_result.stdout
+            error_message = turn_result.error_message
             if status == "inProgress":
                 return observation_pending()
             stdout = _redact_provider_reference(stdout, prepared.thread_id)
+            stdout = _redact_provider_reference(
+                stdout,
+                turn_result.turn_id,
+                replacement="[provider-turn-redacted]",
+            )
+            for response_id in turn_result.response_ids:
+                stdout = _redact_provider_reference(
+                    stdout,
+                    response_id,
+                    replacement="[provider-response-redacted]",
+                )
             error_message = _redact_provider_reference(
                 error_message, prepared.thread_id
             )
+            error_message = _redact_provider_reference(
+                error_message,
+                turn_result.turn_id,
+                replacement="[provider-turn-redacted]",
+            )
+            for response_id in turn_result.response_ids:
+                error_message = _redact_provider_reference(
+                    error_message,
+                    response_id,
+                    replacement="[provider-response-redacted]",
+                )
             if status == "completed":
+                native_attribution, attribution_status = _safe_native_attribution(
+                    store_id=config.project_scope,
+                    thread_id=prepared.thread_id,
+                    turn_id=turn_result.turn_id,
+                    response_ids=turn_result.response_ids,
+                )
                 return AgentLaunchResult(
                     status="completed",
                     exit_code=0,
                     stdout=stdout,
                     duration_seconds=time.monotonic() - started,
-                    metadata=metadata,
+                    metadata={**metadata, "native_attribution_status": attribution_status},
+                    native_attribution=native_attribution,
                 )
             stderr = f"CODEX_APP_SERVER_TURN_{status.upper()}"
             if error_message:
                 stderr += f": {error_message}"
+            native_attribution, attribution_status = _safe_native_attribution(
+                store_id=config.project_scope,
+                thread_id=prepared.thread_id,
+                turn_id=turn_result.turn_id,
+                response_ids=turn_result.response_ids,
+            )
             return AgentLaunchResult(
                 status="failed",
                 exit_code=1,
                 stdout=stdout,
                 stderr=stderr,
                 duration_seconds=time.monotonic() - started,
-                metadata=metadata,
+                metadata={**metadata, "native_attribution_status": attribution_status},
+                native_attribution=native_attribution,
             )
         except CodexAppServerTimeout:
             if turn_submission_attempted:
@@ -1564,8 +1575,6 @@ class CodexCliRuntimeAdapter(AgentRuntimeAdapter):
 
     @staticmethod
     def _validate_resumable_contract(config: _CodexRuntimeConfig) -> None:
-        if config.version not in SUPPORTED_CODEX_APP_SERVER_VERSIONS:
-            raise ValueError("CODEX_RESUME_PROTOCOL_VERSION_UNSUPPORTED")
         if config.session_identity_mode != "exact":
             raise ValueError("CODEX_RESUME_EXACT_SESSION_REQUIRED")
         if config.concurrent_attachment:
@@ -1790,6 +1799,11 @@ class CodexCliRuntimeAdapter(AgentRuntimeAdapter):
         config: _CodexRuntimeConfig, request: AgentRunRequest
     ) -> dict[str, object]:
         params = CodexCliRuntimeAdapter._common_thread_params(config, request)
+        # These are sticky thread-creation controls. Canonical resume candidates
+        # were created by Agent Mesh with both disabled, and current app-server
+        # schemas do not accept them as resume overrides.
+        params.pop("dynamicTools")
+        params.pop("environments")
         params["excludeTurns"] = True
         return params
 
@@ -1885,10 +1899,38 @@ class CodexCliRuntimeAdapter(AgentRuntimeAdapter):
         }
 
 
-def _redact_provider_reference(value: str, reference: str) -> str:
+def _redact_provider_reference(
+    value: str,
+    reference: str,
+    *,
+    replacement: str = "[provider-session-redacted]",
+) -> str:
     if not reference:
         return value
-    return value.replace(reference, "[provider-session-redacted]")
+    return value.replace(reference, replacement)
+
+
+def _safe_native_attribution(
+    *,
+    store_id: str,
+    thread_id: str,
+    turn_id: str,
+    response_ids: tuple[str, ...],
+) -> tuple[dict[str, object] | None, str]:
+    """Keep provider outcome authoritative when optional evidence is unusable."""
+
+    try:
+        return (
+            build_native_attribution(
+                store_id=store_id,
+                thread_id=thread_id,
+                turn_id=turn_id,
+                response_ids=response_ids,
+            ),
+            "exact",
+        )
+    except (NativeAttributionError, UnicodeError):
+        return None, "unavailable_invalid_or_oversized"
 
 
 def _provider_inventory_digest(
@@ -1908,7 +1950,7 @@ def _provider_inventory_digest(
 
 def _provider_turn_for_run(
     turns: list[dict[str, object]], *, run_id: str
-) -> tuple[str, str, str] | None:
+) -> _NativeTurnResult | None:
     matches: list[dict[str, object]] = []
     for turn in turns:
         items = turn.get("items")
@@ -1935,19 +1977,30 @@ def _provider_turn_for_run(
     ):
         raise CodexAppServerError("CODEX_APP_SERVER_TURN_LIST_INVALID")
     stdout = ""
+    response_ids: list[str] = []
     for item in items:
         if isinstance(item, dict) and item.get("type") == "agentMessage":
             text = item.get("text")
             if isinstance(text, str):
                 stdout = text
-    return (
-        status,
-        stdout,
-        "CODEX_APP_SERVER_TURN_ERROR" if turn.get("error") is not None else "",
+            response_id = item.get("id")
+            if isinstance(response_id, str) and response_id and response_id not in response_ids:
+                response_ids.append(response_id)
+    turn_id = turn.get("id")
+    if not isinstance(turn_id, str) or not turn_id:
+        raise CodexAppServerError("CODEX_APP_SERVER_TURN_LIST_INVALID")
+    return _NativeTurnResult(
+        status=status,
+        stdout=stdout,
+        error_message=(
+            "CODEX_APP_SERVER_TURN_ERROR" if turn.get("error") is not None else ""
+        ),
+        turn_id=turn_id,
+        response_ids=tuple(response_ids),
     )
 
 
-def _finalize_identity_boundary(spec: AgentLaunchSpec) -> AgentLaunchSpec:
+def finalize_launch_spec(spec: AgentLaunchSpec) -> AgentLaunchSpec:
     """Apply identity isolation immediately before both subprocess and PTY launch."""
 
     for argument in spec.argv:
@@ -1965,6 +2018,10 @@ def _finalize_identity_boundary(spec: AgentLaunchSpec) -> AgentLaunchSpec:
             raise ValueError("AGENT_INSTANCE_CHILD_BINDING_INVALID") from exc
         environment[INSTANCE_ENV_VAR] = child_instance_handle
     return replace(spec, environment=environment)
+
+
+# Kept for source compatibility with tests and private downstream integrations.
+_finalize_identity_boundary = finalize_launch_spec
 
 
 def _reject_identity_metadata(value: object, *, key_path: str = "metadata") -> None:

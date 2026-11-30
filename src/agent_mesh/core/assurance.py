@@ -10,10 +10,10 @@ import sqlite3
 import stat
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable, cast
+from typing import Any, Iterable, Mapping, cast
 from urllib.parse import urlsplit
 
 from agent_mesh.config import AgentMeshConfig
@@ -40,6 +40,8 @@ REVIEW_BEGIN = "AGENT_MESH_REVIEW_V1_BEGIN"
 REVIEW_END = "AGENT_MESH_REVIEW_V1_END"
 REVIEW_SCHEMA = "agent-mesh.review-response.v1"
 MAX_REVIEW_ARTIFACTS = 16
+MAX_INLINE_REVIEW_FINDINGS = 16
+MAX_REVIEW_ENVELOPE_BYTES = 16 * 1024
 _REVIEW_RE = re.compile(
     rf"(?:^|\n){re.escape(REVIEW_BEGIN)}[ \t]*\n"
     rf"(?P<payload>[^\n]+)\n{re.escape(REVIEW_END)}[ \t]*(?:\n|$)"
@@ -47,8 +49,234 @@ _REVIEW_RE = re.compile(
 _REVIEW_DISPOSITIONS = frozenset({"GO", "CONDITIONAL", "NO-GO", "PASS", "NOT_SATISFIED"})
 
 
+_ASSURANCE_RESOLUTION_GUIDANCE: dict[str, tuple[str, str]] = {
+    "REVIEW_ASSURANCE_LIFECYCLE_ACTION_INVALID": (
+        "The assurance lifecycle action is not supported.",
+        "Choose a documented assurance lifecycle action.",
+    ),
+    "REVIEW_ASSURANCE_LIFECYCLE_REASON_INVALID": (
+        "The assurance lifecycle reason is not supported.",
+        "Choose a documented assurance lifecycle reason.",
+    ),
+    "REVIEW_ASSURANCE_LIFECYCLE_NOTE_INVALID": (
+        "The assurance lifecycle note is invalid.",
+        "Provide one bounded, non-empty note.",
+    ),
+    "REVIEW_ASSURANCE_LIFECYCLE_VERSION_INVALID": (
+        "The assurance lifecycle version is invalid.",
+        "Reload the assurance and use its current positive version.",
+    ),
+    "REVIEW_ASSURANCE_LIFECYCLE_LOCK_REQUIRED": (
+        "The assurance lifecycle write is missing its repository lock.",
+        "Retry through the supported Agent Mesh command surface.",
+    ),
+    "REVIEW_ASSURANCE_LIFECYCLE_STATE_MISSING": (
+        "The assurance lifecycle state is unavailable.",
+        "Rebuild the verified read model and retry.",
+    ),
+    "REVIEW_ASSURANCE_RESPONSE_UNKNOWN": (
+        "The referenced review response is unknown.",
+        "Check the public RES identifier in the current project.",
+    ),
+    "REVIEW_ASSURANCE_LIFECYCLE_VERSION_STALE": (
+        "The assurance changed after it was loaded.",
+        "Reload the assurance and retry against its current version.",
+    ),
+    "REVIEW_ASSURANCE_LIFECYCLE_TRANSITION_INVALID": (
+        "The requested assurance lifecycle transition is not allowed.",
+        "Reload the current assurance state and choose an allowed transition.",
+    ),
+    "REVIEW_ASSURANCE_HUMAN_AUTHORITY_REQUIRED": (
+        "This assurance action requires direct human authority.",
+        "Ask an authorized human participant to perform the action.",
+    ),
+    "ASSURANCE_DECISION_UNKNOWN": (
+        "The referenced decision is unknown.",
+        "Check the decision identifier in the current project.",
+    ),
+    "ASSURANCE_CHANGE_SCOPE_INVALID": (
+        "The advisory decision scope cannot be evaluated.",
+        "Correct the named scope field or meshglob pattern, then reload the decision.",
+    ),
+    "ASSURANCE_CHANGE_SET_TOO_MANY_ENTRIES": (
+        "The advisory change set contains more entries than can be inspected safely.",
+        "Narrow the applicable paths or exclude generated and exempt paths; do not raise the safety limit as a scoping workaround.",
+    ),
+    "ASSURANCE_CHANGE_SET_CONFLICTED": (
+        "The advisory change set contains an unresolved Git conflict.",
+        "Resolve the named conflict before relying on implementation-freshness evidence.",
+    ),
+    "ASSURANCE_CHANGE_SET_TOTAL_BYTES_EXCEEDED": (
+        "The advisory change set contains more worktree content than can be hashed safely.",
+        "Narrow the applicable paths or exclude generated and exempt content.",
+    ),
+    "ASSURANCE_CHANGE_SET_SNAPSHOT_CHANGED": (
+        "The repository changed while advisory freshness was being evaluated.",
+        "Let the current write finish and refresh the evidence; decision approval remains separate.",
+    ),
+    "ASSURANCE_ARTIFACT_URI_SCHEME_UNAUTHORIZED": (
+        "The artifact URI scheme is not authorized.",
+        "Use an authorized URI scheme or a contained repository path.",
+    ),
+    "ASSURANCE_ARTIFACT_URI_CREDENTIALS_FORBIDDEN": (
+        "Credentials are not allowed in an artifact URI.",
+        "Remove embedded credentials and use the configured authentication boundary.",
+    ),
+    "ASSURANCE_ARTIFACT_URI_UNVERIFIED": (
+        "The artifact URI cannot be verified locally.",
+        "Use a content-bound repository artifact for authoritative assurance.",
+    ),
+    "ASSURANCE_ARTIFACT_LOCATION_TYPE_INVALID": (
+        "The artifact location type is not supported.",
+        "Use a repository_path or an authorized non-authoritative URI.",
+    ),
+    "ASSURANCE_ARTIFACT_COUNT_EXCEEDED": (
+        "The assurance contains too many artifact references.",
+        "Reduce the reference set to the documented limit.",
+    ),
+    "ASSURANCE_ARTIFACT_DIGEST_MISMATCH": (
+        "The artifact no longer matches its recorded content binding.",
+        "Re-resolve the named field and record a new content-bound reference.",
+    ),
+    "ASSURANCE_ARTIFACT_SUBJECT_MISMATCH": (
+        "The artifact is bound to a different review subject.",
+        "Use evidence created for the exact current subject.",
+    ),
+    "ASSURANCE_ARTIFACT_PROVENANCE_MISMATCH": (
+        "The artifact provenance does not match the required review provenance.",
+        "Use evidence produced through the required review path.",
+    ),
+    "ASSURANCE_ARTIFACT_CONTRACT_ROOT_MISMATCH": (
+        "The artifact is outside the authorized review root.",
+        "Move or recreate it under the configured project-owned root.",
+    ),
+    "ASSURANCE_ARTIFACT_MEDIA_TYPE_MISMATCH": (
+        "The artifact media type is not allowed by the review contract.",
+        "Use one of the configured media types.",
+    ),
+    "ASSURANCE_ARTIFACT_VISIBILITY_MISMATCH": (
+        "The artifact visibility does not match the review contract.",
+        "Use the configured visibility class.",
+    ),
+    "ASSURANCE_ARTIFACT_TOTAL_BYTES_EXCEEDED": (
+        "The referenced artifacts exceed the review byte limit.",
+        "Reduce or split the evidence within the authorized artifact contract.",
+    ),
+    "ASSURANCE_ARTIFACT_PATH_INVALID": (
+        "The artifact path is not a valid contained repository-relative path.",
+        "Use a normalized relative path without parent traversal.",
+    ),
+    "ASSURANCE_ARTIFACT_PATH_UNAUTHORIZED": (
+        "The artifact path is outside the authorized review roots.",
+        "Use a path under a configured project-owned artifact root.",
+    ),
+    "ASSURANCE_ARTIFACT_ROOT_UNREADABLE": (
+        "The authorized repository root could not be opened safely.",
+        "Check local permissions and repository availability, then retry.",
+    ),
+    "ASSURANCE_ARTIFACT_PARENT_SYMLINK_OR_UNREADABLE": (
+        "An artifact parent directory is a symlink or cannot be read safely.",
+        "Use a contained regular directory path and check local permissions.",
+    ),
+    "ASSURANCE_ARTIFACT_UNREADABLE": (
+        "The named artifact cannot be read safely.",
+        "Check that the path exists and is readable, then retry.",
+    ),
+    "ASSURANCE_ARTIFACT_SYMLINK_FORBIDDEN": (
+        "A symlink is not allowed for this artifact.",
+        "Use a contained regular file instead.",
+    ),
+    "ASSURANCE_ARTIFACT_SYMLINK_UNREADABLE": (
+        "The symlink content could not be read safely.",
+        "Replace it with a stable contained path or retry after the write finishes.",
+    ),
+    "ASSURANCE_ARTIFACT_CHANGED": (
+        "The artifact changed while it was being read.",
+        "Let the current write finish and resolve the artifact again.",
+    ),
+    "ASSURANCE_ARTIFACT_TOO_LARGE": (
+        "The artifact exceeds the bounded read limit.",
+        "Use a smaller artifact or a separately authorized evidence contract.",
+    ),
+    "ASSURANCE_ARTIFACT_NOT_REGULAR": (
+        "The artifact path is not a regular file.",
+        "Use a contained regular file, not a device, socket, or directory.",
+    ),
+    "ASSURANCE_ARTIFACT_DEADLINE_EXCEEDED": (
+        "Assurance resolution exceeded its bounded time limit.",
+        "Retry after repository activity settles or narrow the requested subject.",
+    ),
+    "REVIEW_ASSURANCE_GATE_BINDING_INVALID": (
+        "The review gate binding is invalid.",
+        "Recreate the gate from a current frozen dispatch policy.",
+    ),
+    "REVIEW_ASSURANCE_GATE_BOUNDARY_MISMATCH": (
+        "The review evidence is bound to another transition boundary.",
+        "Request review for the exact current boundary.",
+    ),
+    "REVIEW_ASSURANCE_GATE_TIME_INVALID": (
+        "The review gate time binding is invalid.",
+        "Recreate the gate with a valid canonical timestamp.",
+    ),
+    "REVIEW_ASSURANCE_GATE_POLICY_MISMATCH": (
+        "The review evidence is bound to another policy revision.",
+        "Run review against the exact current policy.",
+    ),
+    "REVIEW_ASSURANCE_GATE_EVIDENCE_MISMATCH": (
+        "The review evidence does not match the current gate subject.",
+        "Run a new review against the exact current subject.",
+    ),
+}
+
+
 class AssuranceResolutionError(ValueError):
     """The requested subject or artifact could not be bound completely."""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        fields: Mapping[str, Any] | None = None,
+    ) -> None:
+        raw = str(code).strip()
+        parsed_code, separator, trailing = raw.partition(":")
+        self.code = parsed_code.strip()
+        normalized_fields = {
+            str(key): value
+            for key, value in dict(fields or {}).items()
+            if value is not None and str(value) != ""
+        }
+        if separator and trailing.strip() and "detail" not in normalized_fields:
+            normalized_fields["detail"] = trailing.strip()
+        self.fields = normalized_fields
+        guidance = _ASSURANCE_RESOLUTION_GUIDANCE.get(self.code)
+        self.mapped = guidance is not None
+        if guidance is None:
+            guidance = (
+                "An unmapped assurance-resolution error occurred.",
+                "Report this as a conformance defect; do not reinterpret it as a generic repository read failure.",
+            )
+        self.message, self.remediation = guidance
+        super().__init__(self.render())
+
+    def render(self) -> str:
+        details = ""
+        if self.fields:
+            rendered = ", ".join(
+                f"{key}={value}" for key, value in sorted(self.fields.items())
+            )
+            details = f" ({rendered})"
+        return f"{self.code}: {self.message}{details} Remediation: {self.remediation}"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "remediation": self.remediation,
+            "fields": dict(self.fields),
+            "mapped": self.mapped,
+            "diagnostic": self.render(),
+        }
 
 
 class ReviewResponseError(ValueError):
@@ -63,6 +291,7 @@ class ReviewResponseEnvelope:
     disposition: str
     finding_counts: dict[str, int]
     artifact_paths: tuple[str, ...]
+    inline_findings: tuple[dict[str, str], ...] = ()
     replaces_response_id: str | None = None
 
 
@@ -270,14 +499,16 @@ def append_assurance_lifecycle_transition(
     }
 
 
-def parse_review_response(body: str) -> ReviewResponseEnvelope:
+def parse_review_response(
+    body: str, *, require_complete_findings: bool = False
+) -> ReviewResponseEnvelope:
     """Parse exactly one single-line JSON envelope from a bounded RES body."""
 
     matches = list(_REVIEW_RE.finditer(body))
     if len(matches) != 1 or body.count(REVIEW_BEGIN) != 1 or body.count(REVIEW_END) != 1:
         raise ReviewResponseError("REVIEW_RESPONSE_ENVELOPE_MISSING_OR_AMBIGUOUS")
     raw = matches[0].group("payload")
-    if len(raw.encode("utf-8")) > 8 * 1024:
+    if len(raw.encode("utf-8")) > MAX_REVIEW_ENVELOPE_BYTES:
         raise ReviewResponseError("REVIEW_RESPONSE_ENVELOPE_TOO_LARGE")
     try:
         value = json.loads(raw)
@@ -292,7 +523,7 @@ def parse_review_response(body: str) -> ReviewResponseEnvelope:
         "finding_counts",
         "artifact_paths",
     }
-    optional = {"replaces_response_id"}
+    optional = {"replaces_response_id", "inline_findings"}
     if (
         not isinstance(value, dict)
         or not required.issubset(value)
@@ -336,6 +567,23 @@ def parse_review_response(body: str) -> ReviewResponseEnvelope:
         normalized_paths.append(path)
     if len(set(normalized_paths)) != len(normalized_paths):
         raise ReviewResponseError("REVIEW_RESPONSE_ARTIFACT_PATHS_DUPLICATE")
+    inline_findings = _normalize_inline_review_findings(value.get("inline_findings", []))
+    inline_counts = {"fatal": 0, "material": 0, "minor": 0}
+    for finding in inline_findings:
+        inline_counts[finding["severity"]] += 1
+    if inline_findings and inline_counts != normalized_counts:
+        raise ReviewResponseError("REVIEW_RESPONSE_INLINE_FINDING_COUNTS_MISMATCH")
+    if (
+        require_complete_findings
+        and (
+            normalized_counts["fatal"]
+            + normalized_counts["material"]
+            + normalized_counts["minor"]
+        )
+        and not normalized_paths
+        and not inline_findings
+    ):
+        raise ReviewResponseError("REVIEW_RESPONSE_FINDINGS_MISSING")
     replaces_response_id = value.get("replaces_response_id")
     if replaces_response_id is not None and (
         not isinstance(replaces_response_id, str)
@@ -351,8 +599,55 @@ def parse_review_response(body: str) -> ReviewResponseEnvelope:
         disposition=disposition,
         finding_counts=normalized_counts,
         artifact_paths=tuple(normalized_paths),
+        inline_findings=tuple(inline_findings),
         replaces_response_id=replaces_response_id,
     )
+
+
+def _normalize_inline_review_findings(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list) or len(value) > MAX_INLINE_REVIEW_FINDINGS:
+        raise ReviewResponseError("REVIEW_RESPONSE_INLINE_FINDINGS_INVALID")
+    required = {
+        "severity",
+        "title",
+        "attack",
+        "why_it_lands",
+        "corrective_wording",
+        "residual_weakness",
+    }
+    normalized: list[dict[str, str]] = []
+    limits = {
+        "title": 512,
+        "attack": 1536,
+        "why_it_lands": 1536,
+        "corrective_wording": 2048,
+        "residual_weakness": 1024,
+    }
+    for item in value:
+        if not isinstance(item, dict) or set(item) != required:
+            raise ReviewResponseError("REVIEW_RESPONSE_INLINE_FINDINGS_INVALID")
+        severity = item.get("severity")
+        if severity not in {"fatal", "material", "minor"}:
+            raise ReviewResponseError("REVIEW_RESPONSE_INLINE_FINDINGS_INVALID")
+        finding = {"severity": str(severity)}
+        for field, maximum in limits.items():
+            raw_text = item.get(field)
+            if not isinstance(raw_text, str):
+                raise ReviewResponseError("REVIEW_RESPONSE_INLINE_FINDINGS_INVALID")
+            text = unicodedata.normalize("NFC", raw_text).strip()
+            if (
+                not text
+                or len(text.encode("utf-8")) > maximum
+                or any(
+                    unicodedata.category(character) in {"Cc", "Zl", "Zp"}
+                    and character not in {"\n", "\t"}
+                    for character in text
+                )
+            ):
+                raise ReviewResponseError("REVIEW_RESPONSE_INLINE_FINDINGS_INVALID")
+            finding[field] = text
+        normalized.append(finding)
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -410,11 +705,96 @@ def resolve_artifact_subject(
     return binding
 
 
+def _decision_change_scope_contract(
+    *,
+    applicability_scope: str | None,
+    affected_code_globs: Iterable[str] | None,
+    exemptions: Iterable[str] | None,
+    generated_artifact_paths: Iterable[str] | None,
+) -> dict[str, Any]:
+    raw_scope = str(applicability_scope or "").strip()
+    normalized_scope = raw_scope if raw_scope in {"paths", "repository", "manual"} else "repository"
+    return {
+        "schema": "agent-mesh.decision-change-scope.v1",
+        "applicability_scope": normalized_scope,
+        "resolution_scope": "paths" if normalized_scope == "paths" else "repository",
+        "affected_code_globs": [str(value).strip() for value in affected_code_globs or ()],
+        "exemptions": [str(value).strip() for value in exemptions or ()],
+        "generated_artifact_paths": [
+            str(value).strip() for value in generated_artifact_paths or ()
+        ],
+    }
+
+
+def _compile_change_scope_patterns(
+    values: Iterable[str],
+    *,
+    field: str,
+) -> tuple[Any, ...]:
+    compiled = []
+    for pattern in values:
+        try:
+            compiled.append(compile_meshglob(pattern))
+        except DecisionGlobError as exc:
+            raise AssuranceResolutionError(
+                "ASSURANCE_CHANGE_SCOPE_INVALID",
+                fields={"field": field, "pattern": pattern, "detail": str(exc)},
+            ) from exc
+    return tuple(compiled)
+
+
+def _change_paths(change: GitChange) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            path
+            for path in (change.path, change.old_path, change.new_path)
+            if path
+        )
+    )
+
+
+def _scope_change_set(
+    change_set: GitChangeSet,
+    scope_contract: Mapping[str, Any],
+) -> GitChangeSet:
+    affected = _compile_change_scope_patterns(
+        cast(Iterable[str], scope_contract.get("affected_code_globs") or ()),
+        field="affected_code_globs",
+    )
+    excluded = (
+        *_compile_change_scope_patterns(
+            cast(Iterable[str], scope_contract.get("exemptions") or ()),
+            field="exemptions",
+        ),
+        *_compile_change_scope_patterns(
+            cast(Iterable[str], scope_contract.get("generated_artifact_paths") or ()),
+            field="generated_artifact_paths",
+        ),
+    )
+    path_scoped = scope_contract.get("resolution_scope") == "paths"
+
+    def selected(change: GitChange) -> bool:
+        paths = _change_paths(change)
+        if path_scoped and not any(
+            matcher.matches(path) for path in paths for matcher in affected
+        ):
+            return False
+        return bool(paths) and not any(
+            matcher.matches(path) for path in paths for matcher in excluded
+        )
+
+    return replace(
+        change_set,
+        changes=tuple(change for change in change_set.changes if selected(change)),
+    )
+
+
 def resolve_change_set_subject(
     repo_root: Path,
     change_set: GitChangeSet,
     *,
     deadline_monotonic: float | None = None,
+    scope_contract: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind Git object commitments plus stable no-follow worktree content."""
 
@@ -425,14 +805,23 @@ def resolve_change_set_subject(
         else time.monotonic() + MAX_ASSURANCE_RESOLUTION_SECONDS
     )
     if len(change_set.changes) > MAX_CHANGE_SUBJECT_ENTRIES:
-        raise AssuranceResolutionError("ASSURANCE_CHANGE_SET_TOO_MANY_ENTRIES")
+        raise AssuranceResolutionError(
+            "ASSURANCE_CHANGE_SET_TOO_MANY_ENTRIES",
+            fields={
+                "observed_entries": len(change_set.changes),
+                "limit_entries": MAX_CHANGE_SUBJECT_ENTRIES,
+            },
+        )
     total_bytes = 0
     entries: list[dict[str, Any]] = []
     worktree_cache: dict[str, StableFile] = {}
     for change in change_set.changes:
         _check_deadline(deadline)
         if change.status[:1] in {"U", "X", "B"} or change.change_kind == "conflicted":
-            raise AssuranceResolutionError(f"ASSURANCE_CHANGE_SET_CONFLICTED: {change.path}")
+            raise AssuranceResolutionError(
+                "ASSURANCE_CHANGE_SET_CONFLICTED",
+                fields={"path": change.path},
+            )
         old_commitment = _object_commitment(change.old_oid, change.old_path_type)
         new_commitment = _object_commitment(change.new_oid, change.new_path_type)
         if _needs_worktree_commitment(change):
@@ -448,7 +837,13 @@ def resolve_change_set_subject(
                 )
                 total_bytes += stable.byte_size
                 if total_bytes > MAX_CHANGE_SUBJECT_TOTAL_BYTES:
-                    raise AssuranceResolutionError("ASSURANCE_CHANGE_SET_TOTAL_BYTES_EXCEEDED")
+                    raise AssuranceResolutionError(
+                        "ASSURANCE_CHANGE_SET_TOTAL_BYTES_EXCEEDED",
+                        fields={
+                            "observed_bytes": total_bytes,
+                            "limit_bytes": MAX_CHANGE_SUBJECT_TOTAL_BYTES,
+                        },
+                    )
                 worktree_cache[candidate_path] = stable
             new_commitment = f"sha256:{stable.sha256}"
         entries.append(
@@ -474,6 +869,8 @@ def resolve_change_set_subject(
         "merge_base": change_set.merge_base,
         "changes": entries,
     }
+    if scope_contract is not None:
+        envelope["scope"] = dict(scope_contract)
     digest = hashlib.sha256(
         json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -493,6 +890,8 @@ def resolve_change_set_subject(
             "entries": entries,
         },
     }
+    if scope_contract is not None:
+        binding["resolution"]["scope"] = dict(scope_contract)
     return binding
 
 
@@ -501,11 +900,34 @@ def resolve_current_change_set_subject(
     *,
     mode: GitChangeMode,
     base: str | None = None,
+    applicability_scope: str | None = None,
+    affected_code_globs: Iterable[str] | None = None,
+    exemptions: Iterable[str] | None = None,
+    generated_artifact_paths: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve one change subject while proving HEAD/index stability end to end."""
 
     root = repo_root.resolve()
     deadline = time.monotonic() + MAX_CHANGE_SUBJECT_RESOLUTION_SECONDS
+    use_decision_scope = any(
+        value is not None
+        for value in (
+            applicability_scope,
+            affected_code_globs,
+            exemptions,
+            generated_artifact_paths,
+        )
+    )
+    scope_contract = (
+        _decision_change_scope_contract(
+            applicability_scope=applicability_scope,
+            affected_code_globs=affected_code_globs,
+            exemptions=exemptions,
+            generated_artifact_paths=generated_artifact_paths,
+        )
+        if use_decision_scope
+        else None
+    )
     before = capture_git_snapshot_identity(root, deadline_monotonic=deadline)
     changes = collect_git_changes(
         root,
@@ -513,10 +935,21 @@ def resolve_current_change_set_subject(
         base=base,
         deadline_monotonic=deadline,
     )
-    subject = resolve_change_set_subject(
-        root,
-        changes,
-        deadline_monotonic=deadline,
+    if scope_contract is not None:
+        changes = _scope_change_set(changes, scope_contract)
+    subject = (
+        resolve_change_set_subject(
+            root,
+            changes,
+            deadline_monotonic=deadline,
+            scope_contract=scope_contract,
+        )
+        if scope_contract is not None
+        else resolve_change_set_subject(
+            root,
+            changes,
+            deadline_monotonic=deadline,
+        )
     )
     second_changes = collect_git_changes(
         root,
@@ -524,10 +957,21 @@ def resolve_current_change_set_subject(
         base=base,
         deadline_monotonic=deadline,
     )
-    second_subject = resolve_change_set_subject(
-        root,
-        second_changes,
-        deadline_monotonic=deadline,
+    if scope_contract is not None:
+        second_changes = _scope_change_set(second_changes, scope_contract)
+    second_subject = (
+        resolve_change_set_subject(
+            root,
+            second_changes,
+            deadline_monotonic=deadline,
+            scope_contract=scope_contract,
+        )
+        if scope_contract is not None
+        else resolve_change_set_subject(
+            root,
+            second_changes,
+            deadline_monotonic=deadline,
+        )
     )
     after = capture_git_snapshot_identity(root, deadline_monotonic=deadline)
     if before != after or subject != second_subject:
@@ -608,7 +1052,10 @@ def validate_typed_artifact_refs(
 ) -> None:
     items = list(references)
     if len(items) > 16:
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_COUNT_EXCEEDED")
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_COUNT_EXCEEDED",
+            fields={"observed_count": len(items), "limit_count": 16},
+        )
     deadline = (
         deadline_monotonic
         if deadline_monotonic is not None
@@ -657,13 +1104,21 @@ def validate_typed_artifact_refs(
             if resolved["visibility"] != artifact_contract.get("visibility"):
                 raise AssuranceResolutionError("ASSURANCE_ARTIFACT_VISIBILITY_MISMATCH")
             if total_bytes > int(artifact_contract.get("max_bytes") or 0):
-                raise AssuranceResolutionError("ASSURANCE_ARTIFACT_TOTAL_BYTES_EXCEEDED")
+                raise AssuranceResolutionError(
+                    "ASSURANCE_ARTIFACT_TOTAL_BYTES_EXCEEDED",
+                    fields={
+                        "observed_bytes": total_bytes,
+                        "limit_bytes": int(artifact_contract.get("max_bytes") or 0),
+                    },
+                )
 
 
 def _authorized_repository_path(config: AgentMeshConfig, location: str) -> tuple[str, Path]:
     raw = Path(location)
     if raw.is_absolute() or not raw.parts or ".." in raw.parts:
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_PATH_INVALID")
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_PATH_INVALID", fields={"path": location}
+        )
     relative = raw.as_posix()
     allowed = False
     for root_value in config.review_assurance.artifact_roots:
@@ -672,7 +1127,9 @@ def _authorized_repository_path(config: AgentMeshConfig, location: str) -> tuple
             allowed = True
             break
     if not allowed:
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_PATH_UNAUTHORIZED")
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_PATH_UNAUTHORIZED", fields={"path": relative}
+        )
     return relative, raw
 
 
@@ -687,7 +1144,10 @@ def _stable_file_at(
     """Hash one repository-relative file without following any path component."""
 
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_PATH_INVALID")
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_PATH_INVALID", fields={"path": relative.as_posix()}
+        )
+    relative_path = relative.as_posix()
     directory_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         directory_flags |= os.O_DIRECTORY
@@ -696,7 +1156,9 @@ def _stable_file_at(
     try:
         directory_fd = os.open(root, directory_flags)
     except OSError as exc:
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_ROOT_UNREADABLE") from exc
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_ROOT_UNREADABLE", fields={"path": "."}
+        ) from exc
     try:
         for component in relative.parts[:-1]:
             _check_deadline(deadline_monotonic)
@@ -704,7 +1166,8 @@ def _stable_file_at(
                 child_fd = os.open(component, directory_flags, dir_fd=directory_fd)
             except OSError as exc:
                 raise AssuranceResolutionError(
-                    "ASSURANCE_ARTIFACT_PARENT_SYMLINK_OR_UNREADABLE"
+                    "ASSURANCE_ARTIFACT_PARENT_SYMLINK_OR_UNREADABLE",
+                    fields={"path": relative_path},
                 ) from exc
             os.close(directory_fd)
             directory_fd = child_fd
@@ -712,35 +1175,57 @@ def _stable_file_at(
         try:
             before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         except OSError as exc:
-            raise AssuranceResolutionError("ASSURANCE_ARTIFACT_UNREADABLE") from exc
+            raise AssuranceResolutionError(
+                "ASSURANCE_ARTIFACT_UNREADABLE", fields={"path": relative_path}
+            ) from exc
         if stat.S_ISLNK(before.st_mode):
             if not allow_symlink:
-                raise AssuranceResolutionError("ASSURANCE_ARTIFACT_SYMLINK_FORBIDDEN")
+                raise AssuranceResolutionError(
+                    "ASSURANCE_ARTIFACT_SYMLINK_FORBIDDEN",
+                    fields={"path": relative_path},
+                )
             try:
                 raw = os.readlink(name, dir_fd=directory_fd).encode("utf-8")
                 after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             except (OSError, UnicodeEncodeError) as exc:
-                raise AssuranceResolutionError("ASSURANCE_ARTIFACT_SYMLINK_UNREADABLE") from exc
+                raise AssuranceResolutionError(
+                    "ASSURANCE_ARTIFACT_SYMLINK_UNREADABLE",
+                    fields={"path": relative_path},
+                ) from exc
             if _stat_identity(before) != _stat_identity(after):
-                raise AssuranceResolutionError("ASSURANCE_ARTIFACT_CHANGED")
+                raise AssuranceResolutionError(
+                    "ASSURANCE_ARTIFACT_CHANGED", fields={"path": relative_path}
+                )
             if len(raw) > max_bytes:
-                raise AssuranceResolutionError("ASSURANCE_ARTIFACT_TOO_LARGE")
+                raise AssuranceResolutionError(
+                    "ASSURANCE_ARTIFACT_TOO_LARGE",
+                    fields={
+                        "path": relative_path,
+                        "observed_bytes": len(raw),
+                        "limit_bytes": max_bytes,
+                    },
+                )
             return StableFile(hashlib.sha256(raw).hexdigest(), len(raw), "inode/symlink")
         if not stat.S_ISREG(before.st_mode):
-            raise AssuranceResolutionError("ASSURANCE_ARTIFACT_NOT_REGULAR")
+            raise AssuranceResolutionError(
+                "ASSURANCE_ARTIFACT_NOT_REGULAR", fields={"path": relative_path}
+            )
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         try:
             descriptor = os.open(name, flags, dir_fd=directory_fd)
         except OSError as exc:
-            raise AssuranceResolutionError("ASSURANCE_ARTIFACT_UNREADABLE") from exc
+            raise AssuranceResolutionError(
+                "ASSURANCE_ARTIFACT_UNREADABLE", fields={"path": relative_path}
+            ) from exc
         try:
             return _stable_open_descriptor(
                 descriptor,
                 before=before,
                 max_bytes=max_bytes,
                 deadline_monotonic=deadline_monotonic,
+                path=relative_path,
             )
         finally:
             os.close(descriptor)
@@ -754,12 +1239,22 @@ def _stable_open_descriptor(
     before: os.stat_result,
     max_bytes: int,
     deadline_monotonic: float,
+    path: str = "",
 ) -> StableFile:
     opened = os.fstat(descriptor)
     if _stat_identity(before) != _stat_identity(opened):
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_CHANGED")
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_CHANGED", fields={"path": path}
+        )
     if opened.st_size > max_bytes:
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_TOO_LARGE")
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_TOO_LARGE",
+            fields={
+                "path": path,
+                "observed_bytes": opened.st_size,
+                "limit_bytes": max_bytes,
+            },
+        )
     digest = hashlib.sha256()
     byte_size = 0
     while True:
@@ -769,11 +1264,20 @@ def _stable_open_descriptor(
             break
         byte_size += len(chunk)
         if byte_size > max_bytes:
-            raise AssuranceResolutionError("ASSURANCE_ARTIFACT_TOO_LARGE")
+            raise AssuranceResolutionError(
+                "ASSURANCE_ARTIFACT_TOO_LARGE",
+                fields={
+                    "path": path,
+                    "observed_bytes": byte_size,
+                    "limit_bytes": max_bytes,
+                },
+            )
         digest.update(chunk)
     after = os.fstat(descriptor)
     if _stat_identity(before) != _stat_identity(after):
-        raise AssuranceResolutionError("ASSURANCE_ARTIFACT_CHANGED")
+        raise AssuranceResolutionError(
+            "ASSURANCE_ARTIFACT_CHANGED", fields={"path": path}
+        )
     return StableFile(digest.hexdigest(), byte_size, "application/octet-stream")
 
 

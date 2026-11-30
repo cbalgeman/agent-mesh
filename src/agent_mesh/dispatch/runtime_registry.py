@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
 from agent_mesh.config import LOCAL_RUNTIME_DRIVER_SOURCE, RuntimeProfile
+from agent_mesh.core.dispatch_schema import PRIVACY_CLASSES
 
 from .adapters import AgentRuntimeAdapter
 
@@ -54,6 +55,8 @@ class RuntimePreflightCheck:
     evidence_class: str = "unverified"
     trust_source: str = "unknown"
     probe_version: str = "agent-mesh.effective-capability.v1"
+    evaluated: bool = True
+    observed_value: str = ""
 
     @property
     def blocking_eligible(self) -> bool:
@@ -73,6 +76,7 @@ class RuntimePreflightResult:
     valid_until_utc: str = ""
     drift_inputs_digest: str = ""
     profile_digest: str = ""
+    observed_version: str = ""
     _host_preflight_proof: object | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -80,8 +84,16 @@ class RuntimePreflightResult:
         return bool(self.checks) and all(check.passed for check in self.checks)
 
     def failure_summary(self) -> str:
-        failures = [check.name for check in self.checks if not check.passed]
-        return ", ".join(failures) if failures else "none"
+        failures = [
+            check.name for check in self.checks if not check.passed and check.evaluated
+        ]
+        unverified = [
+            check.name for check in self.checks if not check.passed and not check.evaluated
+        ]
+        summary = ", ".join(failures) if failures else "none"
+        if unverified:
+            summary += "; unverified: " + ", ".join(unverified)
+        return summary
 
     @property
     def blocking_eligible(self) -> bool:
@@ -112,6 +124,7 @@ class RuntimePreflightResult:
             "valid_until_utc": self.valid_until_utc,
             "drift_inputs_digest": self.drift_inputs_digest,
             "profile_digest": self.profile_digest,
+            "observed_version": self.observed_version,
             "results": results,
         }
         encoded = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -179,6 +192,7 @@ class RuntimeDriverContext:
 
     events_path: Path
     project_scope: str
+    observed_version: str = ""
 
 
 class RuntimePreflightHook(Protocol):
@@ -215,6 +229,7 @@ class RuntimeAdapterDriver:
     providers: frozenset[str]
     preflight: RuntimePreflightHook
     factory: RuntimeFactoryHook
+    content_privacy_class: str
     ownership: str = "agent-mesh-built-in"
     model_policy: str = "runtime-catalog"
     lifecycle_modes: frozenset[RuntimeLifecycleMode] = frozenset(
@@ -268,6 +283,8 @@ class RuntimeAdapterRegistry:
     def _register_validated(self, driver: RuntimeAdapterDriver) -> None:
         if not driver.adapter_id or not driver.providers:
             raise ValueError("runtime driver requires an adapter id and provider set")
+        if driver.content_privacy_class not in PRIVACY_CLASSES:
+            raise ValueError("runtime driver content privacy class is invalid")
         if driver.model_policy != "runtime-catalog":
             raise ValueError("runtime drivers must prove models from the runtime catalog")
         if not driver.lifecycle_modes:
