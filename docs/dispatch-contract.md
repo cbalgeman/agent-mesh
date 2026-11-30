@@ -165,6 +165,15 @@ attempt lifecycle write. Built-in probes are bounded, no-model/no-billing tests
 with one deadline. Help text alone is declaration evidence, not proof that the
 child can actually read the repository, run tools, or use network access.
 
+Effective evidence is bound to the profile's actual launch path. The Codex
+`sandbox` probe proves one-shot execution only and is never reused for a
+resumable `app-server` launch. Until the installed app-server has a bounded,
+no-model probe that observes repository and tool access through that path,
+resumable profiles requiring either capability report them as `UNVERIFIED` and
+fail before any policy, attempt, lease, or other lifecycle event is written.
+An app-server help or generated-schema check may still prove the separate
+continuity protocol; it cannot upgrade unknown effective capabilities.
+
 For the built-in Codex driver, native web search and model-generated shell
 networking are separate boundaries. Network-capability evidence combines the
 runtime's declared native `--search` support with a bounded, no-model connection

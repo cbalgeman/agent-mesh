@@ -1,0 +1,89 @@
+schema_version = 1
+
+[project]
+name = "test_recipient_v2_grant_and_ma0"
+timezone = "America/Los_Angeles"
+key = "test-recipient-v2-grant-and-ma0"
+store_id = "store_01M5382TVYCHQESV5R6MW5JV8T"
+default_sender = "human"
+default_recipient = "human"
+
+[agents]
+participants = ["human", "agent"]
+
+[decision_approval]
+human_approvers = ["human"]
+
+[features]
+hash_chain = true
+body_externalization = false
+
+[version_control]
+state_sharing = "local-only"
+
+[paths]
+events_log = ".agent-mesh/events.jsonl"
+db = ".agent-mesh/messages.db"
+views_dir = ".agent-mesh/views"
+archive_dir = ".agent-mesh/archive"
+bodies_dir = ".agent-mesh/bodies"
+
+[routing]
+preserve_raw_to = true
+
+[routing.aliases]
+
+[checks]
+exempt_paths = [".agent-mesh/**", ".git/**", "**/__pycache__/**", "build/**", "dist/**"]
+
+[compatibility_views]
+
+[compatibility_views.outbox]
+
+[identity]
+integration_registrars = ["agent-mesh-runtime"]
+
+[identity.cross_project_instance_mappings]
+
+[workbench]
+
+[review_assurance]
+enforcement = "advisory"
+independence = "distinct_instance"
+quorum = 1
+validity_seconds = 604800
+reviewer_roles = []
+covered_decisions = []
+path_globs = []
+backlog_transitions = []
+release_gates = []
+artifact_roots = ["docs", ".agent-mesh/reviews"]
+authorized_uri_schemes = []
+
+[context_budget]
+ceiling_bytes = 131072
+instruction_paths = ["AGENTS.md", "CLAUDE.md", "MEMORY.md"]
+hook_sample_paths = ["AGENTS.md"]
+per_prompt_paths = []
+
+[decision_invariants]
+markdown_mode = "off"
+selector_paths = []
+separate_path = "AGENT_RULES.generated.md"
+managed_target = ""
+
+[dispatch]
+
+[dispatch.runtime_profiles]
+
+[adapters.message_lookup]
+class = "agent_mesh.adapters.default.DefaultMessageLookupAdapter"
+domain = "mail"
+privacy_class = "project_private"
+enabled = true
+
+[adapters.ref_extraction]
+class = "agent_mesh.adapters.default.DefaultRefExtractionAdapter"
+domain = "mail"
+privacy_class = "project_private"
+enabled = true

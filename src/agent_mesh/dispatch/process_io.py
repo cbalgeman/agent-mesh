@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import pty
 import selectors
+import select
 import signal
 import subprocess
+import termios
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +21,207 @@ class BoundedProcessResult:
     stdout: bytes
     stderr: bytes
     status: str
+
+
+class BoundedSpawnError(OSError):
+    """Spawn failed with no live process left behind."""
+
+
+class BoundedSpawnOutcomeUnknown(RuntimeError):
+    """Spawn raised after process creation and termination was not confirmed."""
+
+
+class BoundedPtyProcess:
+    """A spawned PTY process whose stdin has not yet received any bytes."""
+
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        master_fd: int,
+        *,
+        deadline: float,
+        output_limit: int,
+    ) -> None:
+        self._process = process
+        self._master_fd = master_fd
+        self._deadline = deadline
+        self._output_limit = output_limit
+        self._output = bytearray()
+        self._status = "completed"
+        self._closed = False
+        self._finished = False
+        if process.stdin is None:
+            raise OSError("subprocess pipe setup failed")
+        os.set_blocking(process.stdin.fileno(), False)
+        os.set_blocking(master_fd, False)
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            self._status = "timeout"
+            if not self.abort():
+                raise BoundedSpawnOutcomeUnknown("bounded process termination unconfirmed")
+            raise TimeoutError("governed launch timeout")
+        return remaining
+
+    def _drain(self) -> None:
+        while True:
+            readable, _, _ = select.select([self._master_fd], [], [], 0)
+            if not readable:
+                return
+            try:
+                chunk = os.read(self._master_fd, 65536)
+            except (BlockingIOError, OSError):
+                return
+            if not chunk:
+                return
+            if len(self._output) + len(chunk) > self._output_limit:
+                self._status = "output_too_large"
+                self._output.clear()
+                self.abort()
+                raise OSError("governed launch output limit exceeded")
+            self._output.extend(chunk)
+
+    def write(self, data: bytes) -> int:
+        if type(data) is not bytes or not data:
+            return 0
+        if self._closed or self._finished or self._process.poll() is not None:
+            raise BrokenPipeError("governed child is not accepting input")
+        stdin = self._process.stdin
+        if stdin is None:
+            raise BrokenPipeError("governed child stdin unavailable")
+        while True:
+            remaining = self._remaining()
+            readable, writable, _ = select.select(
+                [self._master_fd], [stdin.fileno()], [], min(0.05, remaining)
+            )
+            if readable:
+                self._drain()
+            if writable:
+                try:
+                    return os.write(stdin.fileno(), data[:65536])
+                except OSError as exc:
+                    raise BrokenPipeError("governed child write failed") from exc
+            if self._process.poll() is not None:
+                raise BrokenPipeError("governed child exited before input completed")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        stdin = self._process.stdin
+        if stdin is not None and not stdin.closed:
+            stdin.close()
+
+    def finish(self) -> BoundedProcessResult:
+        if self._finished:
+            raise RuntimeError("governed process result already consumed")
+        self.close()
+        termination_confirmed = True
+        try:
+            while self._process.poll() is None:
+                remaining = self._remaining()
+                readable, _, _ = select.select(
+                    [self._master_fd], [], [], min(0.05, remaining)
+                )
+                if readable:
+                    self._drain()
+            self._drain()
+        except TimeoutError:
+            pass
+        finally:
+            self._finished = True
+            if self._process.poll() is None:
+                termination_confirmed = self.abort()
+            self._close_resources()
+        if not termination_confirmed:
+            raise BoundedSpawnOutcomeUnknown("bounded process termination unconfirmed")
+        return BoundedProcessResult(
+            None if self._status == "timeout" else self._process.returncode,
+            bytes(self._output) if self._status != "output_too_large" else b"",
+            b"",
+            self._status,
+        )
+
+    def abort(self) -> bool:
+        _terminate_process_group(self._process)
+        try:
+            self._process.wait(timeout=1)
+        except (subprocess.TimeoutExpired, OSError):
+            self._close_resources()
+            return False
+        confirmed = self._process.poll() is not None
+        self._close_resources()
+        return confirmed
+
+    def _close_resources(self) -> None:
+        self.close()
+        if self._master_fd >= 0:
+            try:
+                os.close(self._master_fd)
+            except OSError:
+                pass
+            self._master_fd = -1
+
+
+def spawn_bounded_pty(
+    argv: tuple[str, ...],
+    *,
+    cwd: Path,
+    environment: dict[str, str],
+    timeout_seconds: float,
+    output_limit: int,
+) -> BoundedPtyProcess:
+    """Spawn exactly one process without writing stdin; the caller owns completion."""
+
+    try:
+        master_fd, slave_fd = pty.openpty()
+    except OSError as exc:
+        raise BoundedSpawnError("bounded PTY was not created") from exc
+    try:
+        attrs = termios.tcgetattr(slave_fd)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    except Exception as exc:
+        os.close(master_fd)
+        os.close(slave_fd)
+        raise BoundedSpawnError("bounded PTY setup failed") from exc
+    try:
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=environment,
+            stdin=subprocess.PIPE,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            shell=False,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        os.close(master_fd)
+        raise BoundedSpawnError("bounded process was not created") from exc
+    except Exception as exc:
+        os.close(master_fd)
+        raise BoundedSpawnOutcomeUnknown("bounded spawn outcome unknown") from exc
+    finally:
+        os.close(slave_fd)
+    try:
+        return BoundedPtyProcess(
+            process,
+            master_fd,
+            deadline=time.monotonic() + timeout_seconds,
+            output_limit=output_limit,
+        )
+    except Exception:
+        _terminate_process_group(process)
+        try:
+            process.wait(timeout=1)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            os.close(master_fd)
+            raise BoundedSpawnOutcomeUnknown("bounded spawn cleanup unconfirmed") from exc
+        os.close(master_fd)
+        raise BoundedSpawnError("bounded process setup failed")
 
 
 def run_bounded_process(
@@ -154,8 +358,10 @@ def run_bounded_process(
                     cleanup_stream.close()
                 except Exception:
                     pass
-        if process.poll() is None:
-            _terminate_process_group(process)
+        # This transport owns the session created above for exactly one bounded
+        # invocation. The group can still contain descendants after its leader
+        # exits, including when that leader killed an immediate provider child.
+        _terminate_process_group(process)
         try:
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:

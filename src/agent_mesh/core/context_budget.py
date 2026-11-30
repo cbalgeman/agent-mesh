@@ -12,9 +12,18 @@ from typing import Any, Iterable
 
 from agent_mesh.adoption import managed_contract_text
 from agent_mesh.config import AgentMeshConfig
+from agent_mesh.core.context_delivery import (
+    build_context_bootstrap,
+    render_bounded_context_bootstrap_json,
+)
 from agent_mesh.core.decision_context import build_decision_context
 from agent_mesh.core.decision_digest import DecisionDigestOverflow, render_decision_digest
+from agent_mesh.core.decision_invariants import (
+    MAX_INVARIANT_PROJECTION_BYTES,
+    build_invariant_projection,
+)
 from agent_mesh.core.decision_applicability import DecisionPathError, normalize_candidate_paths
+from agent_mesh.core.hashing import canonical_json
 from agent_mesh.store.read_model import ReadModelUnavailable, open_read_model
 
 
@@ -268,6 +277,7 @@ def _hook_entries(
                     snapshot,
                     [path],
                     boundary="context_budget_sample",
+                    include_proposed=True,
                 )
                 try:
                     digest = render_decision_digest(context)
@@ -311,6 +321,99 @@ def _hook_entries(
                         "bytes": len(encoded),
                         "estimated_tokens": (len(encoded) + 3) // 4,
                         "sha256": hashlib.sha256(encoded).hexdigest(),
+                    }
+                )
+                budget.require_time()
+                invariant_projection = build_invariant_projection(
+                    config,
+                    snapshot,
+                    paths=[path],
+                    max_bytes=min(
+                        MAX_INVARIANT_PROJECTION_BYTES,
+                        max(1024, budget.remaining_candidate_bytes),
+                    ),
+                )
+                if invariant_projection.get("complete") is not True:
+                    entries.append(
+                        {
+                            "kind": "structured_invariant_sample",
+                            "path": path,
+                            "residency_status": "per_prompt_candidate",
+                            "status": "unavailable",
+                            "bytes": 0,
+                            "estimated_tokens": 0,
+                            "sha256": None,
+                            "diagnostic": "; ".join(
+                                str(item)
+                                for item in invariant_projection.get("warnings", [])
+                            )[:1000],
+                        }
+                    )
+                    continue
+                invariant_bytes = canonical_json(invariant_projection)
+                try:
+                    budget.consume_digest(len(invariant_bytes))
+                except _SourceReadFailure as exc:
+                    entries.append(
+                        {
+                            "kind": "structured_invariant_sample",
+                            "path": path,
+                            "residency_status": "per_prompt_candidate",
+                            "status": exc.status,
+                            "bytes": 0,
+                            "estimated_tokens": 0,
+                            "sha256": None,
+                            "diagnostic": exc.detail,
+                        }
+                    )
+                    continue
+                entries.append(
+                    {
+                        "kind": "structured_invariant_sample",
+                        "path": path,
+                        "residency_status": "per_prompt_candidate",
+                        "status": "measured",
+                        "bytes": len(invariant_bytes),
+                        "estimated_tokens": (len(invariant_bytes) + 3) // 4,
+                        "sha256": hashlib.sha256(invariant_bytes).hexdigest(),
+                    }
+                )
+            budget.require_time()
+            bootstrap = build_context_bootstrap(
+                config,
+                snapshot,
+                deadline_monotonic=budget.deadline_monotonic,
+                include_protocols=False,
+            )
+            rendered_bootstrap, bootstrap_complete = render_bounded_context_bootstrap_json(
+                bootstrap
+            )
+            bootstrap_bytes = rendered_bootstrap.encode("utf-8")
+            try:
+                budget.consume_digest(len(bootstrap_bytes))
+            except _SourceReadFailure as exc:
+                entries.append(
+                    {
+                        "kind": "context_bootstrap_sample",
+                        "path": "<default>",
+                        "residency_status": "per_epoch_candidate",
+                        "status": exc.status,
+                        "bytes": 0,
+                        "estimated_tokens": 0,
+                        "sha256": None,
+                        "diagnostic": exc.detail,
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "kind": "context_bootstrap_sample",
+                        "path": "<default>",
+                        "residency_status": "per_epoch_candidate",
+                        "status": "measured" if bootstrap_complete else "unavailable",
+                        "bytes": len(bootstrap_bytes),
+                        "estimated_tokens": (len(bootstrap_bytes) + 3) // 4,
+                        "sha256": hashlib.sha256(bootstrap_bytes).hexdigest(),
                     }
                 )
             return entries
@@ -366,6 +469,24 @@ def build_context_budget_report(
             _source_entry(config, relative, budget)
             for relative in config.context_budget.instruction_paths
         ]
+        compatibility_sources: list[dict[str, Any]] = []
+        invariant_settings = config.decision_invariants
+        if invariant_settings.markdown_mode != "off":
+            compatibility_path = (
+                invariant_settings.separate_path
+                if invariant_settings.markdown_mode == "separate_file"
+                else str(invariant_settings.managed_target)
+            )
+            if compatibility_path not in config.context_budget.instruction_paths:
+                compatibility_sources.append(
+                    _source_entry(
+                        config,
+                        compatibility_path,
+                        budget,
+                        kind="current_rules_compatibility_projection",
+                        residency_status="configured",
+                    )
+                )
         per_prompt_sources = [
             _source_entry(
                 config,
@@ -397,7 +518,7 @@ def build_context_budget_report(
                     "diagnostic": str(exc)[:1000],
                 }
             ]
-        entries = [*sources, *per_prompt_sources, *hooks]
+        entries = [*sources, *compatibility_sources, *per_prompt_sources, *hooks]
         project_bytes = sum(int(item["bytes"]) for item in entries)
         project_complete = all(
             item["status"] not in _INCOMPLETE_SOURCE_STATUSES
@@ -439,6 +560,7 @@ def build_context_budget_report(
                     "over" if project_bytes > config.context_budget.ceiling_bytes else "within"
                 ),
                 "sources": sources,
+                "compatibility_projections": compatibility_sources,
                 "per_prompt_sources": per_prompt_sources,
                 "hook_outputs": hooks,
             }
@@ -458,7 +580,11 @@ def build_context_budget_report(
         "privacy_class": "project_private",
         "complete": complete,
         "scope": scope,
-        "measurement": "declared files plus representative digest output; actual harness residency is unknown",
+        "measurement": (
+            "declared contract and instruction files plus one default bootstrap and "
+            "representative bounded preflight/rule output; actual harness residency is "
+            "unknown and the aspirational 1000-token target is not claimed"
+        ),
         "candidate_resident_bytes": total_bytes,
         "estimated_tokens": (total_bytes + 3) // 4,
         "ceiling_bytes": total_ceiling,
@@ -499,6 +625,7 @@ def render_context_budget_text(report: dict[str, Any]) -> str:
         )
         for item in [
             *project["sources"],
+            *project["compatibility_projections"],
             *project["per_prompt_sources"],
             *project["hook_outputs"],
         ]:

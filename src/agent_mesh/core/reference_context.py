@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections import Counter
@@ -9,6 +10,7 @@ from typing import Any, Iterable
 
 from agent_mesh.config import AgentMeshConfig
 from agent_mesh.core.decision_projection import decision_revision_sha_from_projection
+from agent_mesh.core.hashing import canonical_json
 from agent_mesh.core.reference_syntax import ReferenceOccurrence, reference_kind
 from agent_mesh.store.read_model import ReadModelSnapshot
 from agent_mesh.store.sqlite import (
@@ -235,6 +237,12 @@ def _resolve_reference(
         return _resolve_message_reference(conn, reference, kind=kind)
     if kind == "backlog":
         return _resolve_backlog_reference(conn, reference)
+    if kind == "agent_ruling":
+        return _resolve_agent_ruling_reference(conn, reference)
+    if kind == "human_action":
+        return _resolve_human_action_reference(conn, reference)
+    if kind == "handoff":
+        return _resolve_handoff_reference(conn, reference)
     if kind == "agent_instance":
         return _resolve_agent_instance_reference(
             conn,
@@ -355,6 +363,9 @@ def _resolve_backlog_reference(conn: sqlite3.Connection, reference: str) -> dict
         canonical_id=str(row["id"]),
         title=str(row["title"]),
         status=status,
+        revision_sha256=_projection_row_revision(
+            "agent-mesh.backlog-projection-ref.v1", row
+        ),
         state_event_seq=int(row["event_seq"]),
         canonical_text=text,
         canonical_text_field=field,
@@ -365,6 +376,19 @@ def _resolve_backlog_reference(conn: sqlite3.Connection, reference: str) -> dict
     result["lane"] = str(row["lane"] or "")
     result["work_item_fields"] = work_item_fields
     return result
+
+
+def _projection_row_revision(domain: str, row: sqlite3.Row) -> str:
+    material = {
+        key: row[key]
+        for key in row.keys()
+        if key not in {"event_seq", "updated_utc"}
+    }
+    digest = hashlib.sha256()
+    digest.update(domain.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(canonical_json(material))
+    return digest.hexdigest()
 
 
 def _resolve_agent_instance_reference(
@@ -389,6 +413,145 @@ def _resolve_agent_instance_reference(
     result["participant"] = str(row["participant"])
     if include_diagnostics:
         result["internal_id"] = str(row["id"])
+    return result
+
+
+def _resolve_agent_ruling_reference(
+    conn: sqlite3.Connection,
+    reference: str,
+) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM agent_rulings WHERE ruling_id=?",
+        (reference,),
+    ).fetchone()
+    if row is None:
+        return _base_reference(
+            reference,
+            kind="agent_ruling",
+            resolution_status="not_found",
+        )
+    text, field, truncated = _row_text(row, fields=("ruling",))
+    status = str(row["lifecycle_state"])
+    warnings = [
+        "agent ruling is non-governing evidence; it is not human approval or execution authority"
+    ]
+    if status == "withdrawn":
+        warnings.append("agent ruling has been withdrawn")
+    if bool(row["requires_attention"]):
+        warnings.append("agent ruling requires human attention")
+    result = _base_reference(
+        reference,
+        kind="agent_ruling",
+        resolution_status="resolved",
+        canonical_id=str(row["ruling_id"]),
+        title=str(row["question"]),
+        status=status,
+        revision_sha256=str(row["revision_sha256"]),
+        state_event_seq=int(row["event_seq"]),
+        canonical_text=text,
+        canonical_text_field=field,
+        canonical_text_truncated=truncated,
+        warnings=warnings,
+    )
+    result.update(
+        {
+            "disposition": str(row["disposition"]),
+            "reversibility": str(row["reversibility"]),
+            "requires_attention": bool(row["requires_attention"]),
+            "request_id": str(row["request_id"]),
+            "assumptions": json_loads(row["assumptions_json"], []),
+        }
+    )
+    return result
+
+
+def _resolve_human_action_reference(
+    conn: sqlite3.Connection,
+    reference: str,
+) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM human_actions WHERE action_id=?", (reference,)
+    ).fetchone()
+    if row is None:
+        return _base_reference(
+            reference,
+            kind="human_action",
+            resolution_status="not_found",
+        )
+    text, field, truncated = _row_text(row, fields=("ask",))
+    warnings: list[str] = []
+    if str(row["state"]) == "pending":
+        warnings.append("human action remains pending; do not infer a human response")
+    result = _base_reference(
+        reference,
+        kind="human_action",
+        resolution_status="resolved",
+        canonical_id=str(row["action_id"]),
+        title=str(row["ask"]),
+        status=str(row["state"]),
+        revision_sha256=str(row["revision_sha256"]),
+        state_event_seq=int(row["event_seq"]),
+        canonical_text=text,
+        canonical_text_field=field,
+        canonical_text_truncated=truncated,
+        warnings=warnings,
+    )
+    result.update(
+        {
+            "recipient": str(row["recipient"]),
+            "action_kind": str(row["kind"]),
+            "attention_code": str(row["attention_code"] or ""),
+            "attention_origin": str(row["attention_origin"] or "unranked"),
+            "source_ref": json_loads(row["source_ref_json"], {}),
+        }
+    )
+    return result
+
+
+def _resolve_handoff_reference(
+    conn: sqlite3.Connection,
+    reference: str,
+) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT h.*, successor.handoff_id AS superseded_by FROM handoffs h "
+        "LEFT JOIN handoffs successor ON successor.supersedes=h.handoff_id "
+        "WHERE h.handoff_id=?",
+        (reference,),
+    ).fetchone()
+    if row is None:
+        return _base_reference(
+            reference,
+            kind="handoff",
+            resolution_status="not_found",
+        )
+    text, field, truncated = _row_text(row, fields=("next_safe_action", "objective"))
+    superseded_by = str(row["superseded_by"] or "")
+    warnings = [
+        "handoff is resume context; it does not dispatch work or provide completion evidence or execution authority"
+    ]
+    if superseded_by:
+        warnings.append(f"handoff is superseded by {superseded_by}")
+    result = _base_reference(
+        reference,
+        kind="handoff",
+        resolution_status="resolved",
+        canonical_id=str(row["handoff_id"]),
+        title=str(row["objective"]),
+        status="superseded" if superseded_by else "current_lane_tip",
+        revision_sha256=str(row["revision_sha256"]),
+        state_event_seq=int(row["event_seq"]),
+        canonical_text=text,
+        canonical_text_field=field,
+        canonical_text_truncated=truncated,
+        warnings=warnings,
+    )
+    result.update(
+        {
+            "lane": str(row["lane"]),
+            "supersedes": str(row["supersedes"] or ""),
+            "superseded_by": superseded_by,
+        }
+    )
     return result
 
 
@@ -495,6 +658,9 @@ def _record_semantics(kind: str) -> str | None:
         "response": "coordination_record",
         "backlog": "work_item_history",
         "agent_instance": "identity_record",
+        "agent_ruling": "non_governing_agent_judgment",
+        "human_action": "human_attention_request",
+        "handoff": "bounded_resume_context",
     }.get(kind)
 
 
@@ -519,6 +685,12 @@ def _authority_class(
         return "coordination"
     if kind == "agent_instance":
         return "identity"
+    if kind == "agent_ruling":
+        return "evidence_only"
+    if kind == "human_action":
+        return "human_response_required"
+    if kind == "handoff":
+        return "context_only"
     return None
 
 

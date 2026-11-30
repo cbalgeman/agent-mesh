@@ -11,11 +11,16 @@ import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PureWindowsPath
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Literal, cast
 
 from agent_mesh.core.decision_applicability import normalize_candidate_path
 
 GitChangeMode = Literal["pr", "staged", "worktree", "full"]
+GitSubcommand = Literal["diff", "ls-files", "merge-base", "rev-parse"]
+
+_ALLOWED_GIT_SUBCOMMANDS = frozenset({"diff", "ls-files", "merge-base", "rev-parse"})
+_MAX_GIT_ARGUMENTS = 64
+_MAX_GIT_ARGUMENT_BYTES = 4096
 
 MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_GIT_STDERR_BYTES = 64 * 1024
@@ -441,22 +446,13 @@ def _run_git(
     *,
     deadline: float | None = None,
 ) -> bytes:
-    command = argv
-    if argv and argv[0] == "git":
-        command = [
-            "git",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.allow=never",
-            *argv[1:],
-        ]
+    subcommand, arguments = _validated_git_invocation(argv)
     if deadline is None:
         deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
     if deadline <= time.monotonic():
         raise GitChangeUnavailable("Git decision check timed out")
     try:
-        process = _start_git_process(command, root)
+        process = _start_git_process(subcommand, arguments, root)
     except FileNotFoundError as exc:
         raise GitChangeUnavailable("Git executable is unavailable") from exc
     except OSError as exc:
@@ -541,7 +537,56 @@ def _run_git(
     return bytes(captures["stdout"].data)
 
 
-def _start_git_process(command: list[str], root: Path) -> subprocess.Popen[bytes]:
+def _validated_git_invocation(argv: list[str]) -> tuple[GitSubcommand, tuple[str, ...]]:
+    """Accept only Agent Mesh's closed Git command surface.
+
+    The executable, global options, and subcommand are selected here rather
+    than accepted from a caller. Dynamic values remain individual argv
+    elements and cannot contain control text or exceed the bounded envelope.
+    """
+
+    if (
+        len(argv) < 3
+        or argv[0] != "git"
+        or argv[1] != "--no-optional-locks"
+        or argv[2] not in _ALLOWED_GIT_SUBCOMMANDS
+    ):
+        raise GitChangeUnavailable("unsupported internal Git invocation")
+    raw_arguments = argv[3:]
+    if len(raw_arguments) > _MAX_GIT_ARGUMENTS:
+        raise GitChangeUnavailable("Git decision check exceeds its argument bound")
+    arguments: list[str] = []
+    for raw_argument in raw_arguments:
+        argument = str(raw_argument)
+        try:
+            encoded = argument.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise GitChangeUnavailable("Git argument is not valid UTF-8") from exc
+        if len(encoded) > _MAX_GIT_ARGUMENT_BYTES:
+            raise GitChangeUnavailable("Git argument exceeds its byte bound")
+        if any(ord(character) < 32 or ord(character) == 127 for character in argument):
+            raise GitChangeUnavailable("Git argument contains control text")
+        arguments.append(argument)
+    return cast(GitSubcommand, argv[2]), tuple(arguments)
+
+
+def _start_git_process(
+    subcommand: GitSubcommand,
+    arguments: tuple[str, ...],
+    root: Path,
+) -> subprocess.Popen[bytes]:
+    if subcommand not in _ALLOWED_GIT_SUBCOMMANDS:
+        raise GitChangeUnavailable("unsupported internal Git subcommand")
+    command = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.allow=never",
+        "--no-optional-locks",
+        subcommand,
+        *arguments,
+    ]
     if os.name == "nt":
         return subprocess.Popen(
             command,

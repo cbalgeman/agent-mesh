@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -20,12 +21,25 @@ except ImportError:  # pragma: no cover - POSIX CI covers the lock hardening pat
     fcntl = None  # type: ignore[assignment]
 
 OwnerStatus = Literal["live", "stale_pid_dead", "stale_age_exceeded", "cannot_verify"]
+WriterLockState = Literal[
+    "absent",
+    "initializing",
+    "live",
+    "stale",
+    "unverifiable",
+    "ownerless",
+    "invalid",
+]
 
 STALE_LOCK_SECONDS = 600
+LOCK_METADATA_GRACE_SECONDS = 0.25
+MAX_LOCK_OWNER_BYTES = 4 * 1024
+OS_LOCK_PROTOCOL = "os-lock-v1"
+DIRECTORY_LOCK_PROTOCOL = "directory-lock-v1"
 _ACTIVE_LOCKS_LOCK = threading.Lock()
 
 
-def _read_boot_id() -> str:
+def _read_boot_id(*, timeout_seconds: float = 2.0) -> str:
     """Return a system identifier that changes at every boot.
 
     Used to detect PID reuse across reboots: if our recorded boot_id differs from
@@ -46,7 +60,7 @@ def _read_boot_id() -> str:
             ["sysctl", "-n", "kern.boottime"],
             capture_output=True,
             text=True,
-            timeout=2,
+            timeout=timeout_seconds,
             check=False,
         )
         if result.returncode == 0:
@@ -99,6 +113,27 @@ class LockOwner:
     start_utc: str | None
     last_event_seq: str | None
     boot_id: str | None
+    lock_protocol: str | None
+
+
+@dataclass(frozen=True)
+class WriterLockObservation:
+    """Content-free, mutation-free observation of writer coordination state."""
+
+    state: WriterLockState
+    owner_status: OwnerStatus | Literal["missing", "invalid"] | None
+    metadata_complete: bool
+    retry_after_ms: int | None
+    safe_to_retry: bool
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "owner_status": self.owner_status,
+            "metadata_complete": self.metadata_complete,
+            "retry_after_ms": self.retry_after_ms,
+            "safe_to_retry": self.safe_to_retry,
+        }
 
 
 def acquire(lock_dir: str | Path, retries: int = 200, retry_ms: int = 50) -> LockHandle:
@@ -117,6 +152,18 @@ def acquire(lock_dir: str | Path, retries: int = 200, retry_ms: int = 50) -> Loc
             path.mkdir()
         except FileExistsError:
             queue_depth += 1
+            owner = _read_owner(path)
+            if (
+                lock_file_fd >= 0
+                and owner.lock_protocol == OS_LOCK_PROTOCOL
+                and not _path_has_active_lock(path)
+            ):
+                # Holding the supported OS lock proves that no current-protocol
+                # writer owns this diagnostic directory. This remains safe even
+                # if the recorded PID has since been reused.
+                force_unlock(path, operator_action=True)
+                _release_lock_file(lock_file_fd)
+                continue
             owner_status = check_owner(path)
             if owner_status in {"stale_pid_dead", "stale_age_exceeded"}:
                 force_unlock(path, operator_action=True)
@@ -127,7 +174,7 @@ def acquire(lock_dir: str | Path, retries: int = 200, retry_ms: int = 50) -> Loc
             continue
 
         try:
-            _write_owner(path, last_event_seq=None)
+            _write_owner(path, last_event_seq=None, lock_file_fd=lock_file_fd)
             _fsync_dir(path.parent)
         except BaseException:
             force_unlock(path, operator_action=True)
@@ -205,6 +252,12 @@ def _consume_lock_handles_for_path(path: Path) -> list[int | None]:
     return active_fds
 
 
+def _path_has_active_lock(path: Path) -> bool:
+    resolved = path.resolve()
+    with _ACTIVE_LOCKS_LOCK:
+        return any(active.path == resolved for active in _ACTIVE_LOCKS.values())
+
+
 def release(
     lock_dir: str | Path,
     last_event_seq: int | None = None,
@@ -215,7 +268,11 @@ def release(
     try:
         if not path.exists():
             return
-        _write_owner(path, last_event_seq=last_event_seq)
+        _write_owner(
+            path,
+            last_event_seq=last_event_seq,
+            lock_file_fd=lock_file_fd,
+        )
         owner_path = path / "owner.txt"
         if owner_path.exists():
             owner_path.unlink()
@@ -226,7 +283,11 @@ def release(
         _release_lock_file(lock_file_fd)
 
 
-def check_owner(lock_dir: str | Path) -> OwnerStatus:
+def check_owner(
+    lock_dir: str | Path,
+    *,
+    boot_id_timeout_seconds: float = 2.0,
+) -> OwnerStatus:
     """Return the lock owner status using the stale-lock rules.
 
     Detect PID reuse across reboots via boot_id. If the recorded boot_id differs
@@ -236,7 +297,7 @@ def check_owner(lock_dir: str | Path) -> OwnerStatus:
     path = Path(lock_dir)
     owner = _read_owner(path)
     local_hostname = socket.gethostname()
-    current_boot_id = _read_boot_id()
+    current_boot_id = _read_boot_id(timeout_seconds=boot_id_timeout_seconds)
 
     if owner.hostname == local_hostname and owner.pid is not None:
         # Boot-id check first: if known and changed, the lock is provably stale.
@@ -248,6 +309,102 @@ def check_owner(lock_dir: str | Path) -> OwnerStatus:
     if age > STALE_LOCK_SECONDS:
         return "stale_age_exceeded"
     return "cannot_verify"
+
+
+def observe_writer_lock(lock_dir: str | Path) -> WriterLockObservation:
+    """Inspect writer metadata without creating, acquiring, repairing, or deleting it."""
+
+    path = Path(lock_dir)
+    try:
+        lock_stat = path.lstat()
+    except FileNotFoundError:
+        return WriterLockObservation(
+            state="absent",
+            owner_status=None,
+            metadata_complete=False,
+            retry_after_ms=None,
+            safe_to_retry=False,
+        )
+    except OSError:
+        return WriterLockObservation(
+            state="invalid",
+            owner_status="invalid",
+            metadata_complete=False,
+            retry_after_ms=None,
+            safe_to_retry=False,
+        )
+    if not stat.S_ISDIR(lock_stat.st_mode):
+        return WriterLockObservation(
+            state="invalid",
+            owner_status="invalid",
+            metadata_complete=False,
+            retry_after_ms=None,
+            safe_to_retry=False,
+        )
+
+    owner_path = path / "owner.txt"
+    try:
+        owner_stat = owner_path.lstat()
+    except FileNotFoundError:
+        age = max(0.0, time.time() - lock_stat.st_mtime)
+        initializing = age <= LOCK_METADATA_GRACE_SECONDS
+        return WriterLockObservation(
+            state="initializing" if initializing else "ownerless",
+            owner_status="missing",
+            metadata_complete=False,
+            retry_after_ms=(
+                max(1, round((LOCK_METADATA_GRACE_SECONDS - age) * 1000))
+                if initializing
+                else None
+            ),
+            safe_to_retry=initializing,
+        )
+    except OSError:
+        return WriterLockObservation(
+            state="invalid",
+            owner_status="invalid",
+            metadata_complete=False,
+            retry_after_ms=None,
+            safe_to_retry=False,
+        )
+    if not stat.S_ISREG(owner_stat.st_mode) or owner_stat.st_size > MAX_LOCK_OWNER_BYTES:
+        return WriterLockObservation(
+            state="invalid",
+            owner_status="invalid",
+            metadata_complete=False,
+            retry_after_ms=None,
+            safe_to_retry=False,
+        )
+
+    owner = _read_owner(path)
+    if owner.pid is None or not owner.hostname:
+        return WriterLockObservation(
+            state="ownerless",
+            owner_status="invalid",
+            metadata_complete=False,
+            retry_after_ms=None,
+            safe_to_retry=False,
+        )
+    status = check_owner(path, boot_id_timeout_seconds=0.05)
+    if status == "live":
+        state: WriterLockState = "live"
+        retry_after_ms = 100
+        safe_to_retry = True
+    elif status in {"stale_pid_dead", "stale_age_exceeded"}:
+        state = "stale"
+        retry_after_ms = None
+        safe_to_retry = False
+    else:
+        state = "unverifiable"
+        retry_after_ms = 250
+        safe_to_retry = True
+    return WriterLockObservation(
+        state=state,
+        owner_status=status,
+        metadata_complete=True,
+        retry_after_ms=retry_after_ms,
+        safe_to_retry=safe_to_retry,
+    )
 
 
 def force_unlock(lock_dir: str | Path, operator_action: bool = True) -> None:
@@ -272,7 +429,12 @@ def force_unlock(lock_dir: str | Path, operator_action: bool = True) -> None:
             _release_lock_file(active_fd)
 
 
-def _write_owner(lock_dir: Path, last_event_seq: int | None) -> None:
+def _write_owner(
+    lock_dir: Path,
+    last_event_seq: int | None,
+    *,
+    lock_file_fd: int | None,
+) -> None:
     lock_dir.mkdir(exist_ok=True)
     owner_path = lock_dir / "owner.txt"
     lines = [
@@ -281,19 +443,69 @@ def _write_owner(lock_dir: Path, last_event_seq: int | None) -> None:
         f"start_utc={datetime.now(UTC).replace(microsecond=0).isoformat().replace('+00:00', 'Z')}",
         f"last_event_seq={'' if last_event_seq is None else last_event_seq}",
         f"boot_id={_read_boot_id()}",
+        (
+            f"lock_protocol={OS_LOCK_PROTOCOL}"
+            if lock_file_fd is not None and lock_file_fd >= 0
+            else f"lock_protocol={DIRECTORY_LOCK_PROTOCOL}"
+        ),
     ]
-    with owner_path.open("w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    temporary = lock_dir / f".owner.{secrets.token_hex(8)}.tmp"
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        view = memoryview(payload)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError(errno.EIO, "cannot write writer-lock owner metadata")
+            view = view[written:]
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = None
+        os.replace(temporary, owner_path)
+        _fsync_dir(lock_dir)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _read_owner(lock_dir: Path) -> LockOwner:
     fields: dict[str, str] = {}
+    owner_path = lock_dir / "owner.txt"
+    descriptor: int | None = None
     try:
-        text = (lock_dir / "owner.txt").read_text(encoding="utf-8")
-    except OSError:
-        return LockOwner(pid=None, hostname=None, start_utc=None, last_event_seq=None, boot_id=None)
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(owner_path, flags)
+        owner_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(owner_stat.st_mode) or owner_stat.st_size > MAX_LOCK_OWNER_BYTES:
+            raise OSError(errno.EINVAL, "invalid writer-lock owner metadata")
+        payload = os.read(descriptor, MAX_LOCK_OWNER_BYTES + 1)
+        if len(payload) > MAX_LOCK_OWNER_BYTES:
+            raise OSError(errno.EFBIG, "writer-lock owner metadata is too large")
+        text = payload.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return LockOwner(
+            pid=None,
+            hostname=None,
+            start_utc=None,
+            last_event_seq=None,
+            boot_id=None,
+            lock_protocol=None,
+        )
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
     for line in text.splitlines():
         key, sep, value = line.partition("=")
@@ -312,6 +524,7 @@ def _read_owner(lock_dir: Path) -> LockOwner:
         start_utc=fields.get("start_utc"),
         last_event_seq=fields.get("last_event_seq"),
         boot_id=fields.get("boot_id"),
+        lock_protocol=fields.get("lock_protocol"),
     )
 
 

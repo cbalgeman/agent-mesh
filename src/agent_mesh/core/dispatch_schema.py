@@ -19,12 +19,26 @@ import hashlib
 import json
 import re
 import unicodedata
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable
 
+from agent_mesh.core.native_attribution import (
+    NativeAttributionError,
+    validate_native_attribution,
+)
+
 DISPATCH_BODY_LEAK = "DISPATCH_BODY_LEAK"
+GOVERNING_EXECUTION_CONTRACT_SCHEMA = "agent-mesh.governing-execution-contract.v1"
+GOVERNING_TIMEOUT_DEFAULT_CONTRACT = "agent-mesh.dispatch-timeout-default.v1"
+GOVERNING_DEFAULT_TIMEOUT_SECONDS = 3_600
+GOVERNING_MAX_TIMEOUT_SECONDS = 21_600
+GOVERNING_PREPARATION_BUDGET_SECONDS = 300
+GOVERNING_LEASE_MARGIN_SECONDS = 60
 
 DISPATCH_EVENT_KINDS = frozenset(
     {
+        "mcp_dispatch_operation_admitted",
         "dispatch_run_planned",
         "dispatch_run_blocked",
         "dispatch_lease_acquired",
@@ -85,6 +99,78 @@ INDEPENDENCE_CLASSES = frozenset(
         "external_unverified",
     }
 )
+
+
+@dataclass(frozen=True)
+class ReviewIndependence:
+    """One replay-stable classification of reviewer separation from the subject author."""
+
+    independence_class: str
+    distinct_instance: bool
+    distinct_context: bool
+    missing_instance_authority: bool
+    missing_context_authority: bool
+
+
+def classify_review_independence(
+    *,
+    required_independence: str,
+    author_instance: str,
+    author_context: str,
+    reviewer_instance: str,
+    reviewer_context: str,
+) -> ReviewIndependence:
+    """Classify the same provenance facts identically during append and replay.
+
+    A dimension can be distinct only when both sides are known. Missing author
+    provenance makes the result externally unverified only when the configured
+    policy requires that dimension; an unrelated missing dimension must not
+    inflate the recorded class.
+    """
+
+    missing_instance_authority = (
+        required_independence in {"distinct_instance", "distinct_instance_and_context"}
+        and not author_instance
+    )
+    missing_context_authority = (
+        required_independence in {"distinct_context", "distinct_instance_and_context"}
+        and not author_context
+    )
+    distinct_instance = (
+        bool(author_instance) and bool(reviewer_instance) and (reviewer_instance != author_instance)
+    )
+    distinct_context = (
+        bool(author_context) and bool(reviewer_context) and (reviewer_context != author_context)
+    )
+    independence_class = (
+        "external_unverified"
+        if missing_instance_authority or missing_context_authority
+        else (
+            "distinct_instance_and_context"
+            if distinct_instance and distinct_context
+            else "distinct_instance"
+            if distinct_instance
+            else "distinct_context"
+            if distinct_context
+            else "same_context"
+        )
+    )
+    return ReviewIndependence(
+        independence_class=independence_class,
+        distinct_instance=distinct_instance,
+        distinct_context=distinct_context,
+        missing_instance_authority=missing_instance_authority,
+        missing_context_authority=missing_context_authority,
+    )
+
+
+def _native_attribution(value: Any, field: str) -> None:
+    try:
+        validate_native_attribution(value)
+    except NativeAttributionError as exc:
+        raise DispatchSchemaError(f"{field} is invalid: {exc}") from exc
+
+
 PROVENANCE_REQUIREMENTS = frozenset(
     {"runtime_profile", "instance", "context", "subject_binding", "artifact_digest"}
 )
@@ -252,6 +338,35 @@ def _positive_int(value: Any, path: str) -> None:
         raise DispatchSchemaError(f"{path} must be >= 1")
 
 
+def _mail_schema_6(value: Any, path: str) -> None:
+    if type(value) is not int or value != 6:
+        raise DispatchSchemaError(f"{path} must equal 6")
+
+
+def _mail_schema_7(value: Any, path: str) -> None:
+    if type(value) is not int or value != 7:
+        raise DispatchSchemaError(f"{path} must equal 7")
+
+
+def _mcp_operation_key(value: Any, path: str) -> None:
+    _s(maxlen=128)(value, path)
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value)
+            or re.search(r"(?i)(api[-_]?key|access[-_]?token|refresh[-_]?token|"
+                         r"authorization|bearer|password|secret|"
+                         r"(?:^|[-_:/])(?:sk|ghp|github_pat)[-_][A-Za-z0-9]{8,})", value)):
+        raise DispatchSchemaError(f"{path} is invalid")
+
+
+def _mcp_admitted_utc(value: Any, path: str) -> None:
+    _s(maxlen=40)(value, path)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", value):
+        raise DispatchSchemaError(f"{path} must be a UTC timestamp")
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise DispatchSchemaError(f"{path} must be a valid UTC timestamp") from None
+
+
 def _purpose(value: Any, path: str) -> None:
     _s(maxlen=64)(value, path)
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", value):
@@ -395,16 +510,40 @@ def _runtime_profile_revision(value: Any, path: str) -> None:
         "driver_manifest_sha256",
         "digest",
     }
-    if not isinstance(value, dict) or set(value) != required:
+    optional = {"version_policy", "minimum_version", "blocked_versions", "governing_delivery"}
+    if (
+        not isinstance(value, dict)
+        or not required.issubset(value)
+        or set(value) - required - optional
+    ):
         raise DispatchSchemaError(f"{path} has invalid runtime-profile revision fields")
-    for field in required - {
+    scalar_fields = (required | (set(value) & optional)) - {
         "required_capabilities",
+        "blocked_versions",
         "resumable",
         "concurrent_attachment",
         "digest",
-    }:
-        _s(maxlen=256, allow_empty=field in {"driver_protocol", "driver_manifest_sha256"})(
+    }
+    version_policy = value.get("version_policy", "exact")
+    if "governing_delivery" in value:
+        _enum(frozenset({"required"}))(value["governing_delivery"], f"{path}.governing_delivery")
+    _enum(frozenset({"exact", "contract"}))(version_policy, f"{path}.version_policy")
+    for field in scalar_fields:
+        _s(
+            maxlen=256,
+            allow_empty=field
+            in {"driver_protocol", "driver_manifest_sha256", "minimum_version"}
+            or (field == "version" and version_policy == "contract"),
+        )(
             value[field], f"{path}.{field}"
+        )
+    if version_policy == "exact" and not value["version"]:
+        raise DispatchSchemaError(f"{path}.version is required for exact policy")
+    if version_policy == "contract" and value["version"]:
+        raise DispatchSchemaError(f"{path}.version must be empty for contract policy")
+    if "blocked_versions" in value:
+        _str_array_free(max_items=64, maxlen=128)(
+            value["blocked_versions"], f"{path}.blocked_versions"
         )
     _str_array_free(max_items=32, maxlen=64)(
         value["required_capabilities"], f"{path}.required_capabilities"
@@ -595,6 +734,35 @@ def _finding_counts(value: Any, path: str) -> None:
             raise DispatchSchemaError(f"{path}.{field} must be between 0 and 1000")
 
 
+def _inline_review_findings(value: Any, path: str) -> None:
+    if not isinstance(value, list) or len(value) > 16:
+        raise DispatchSchemaError(f"{path} must be an array of at most 16 findings")
+    required = {
+        "severity",
+        "title",
+        "attack",
+        "why_it_lands",
+        "corrective_wording",
+        "residual_weakness",
+    }
+    limits = {
+        "title": 512,
+        "attack": 1536,
+        "why_it_lands": 1536,
+        "corrective_wording": 2048,
+        "residual_weakness": 1024,
+    }
+    for index, item in enumerate(value):
+        item_path = f"{path}[{index}]"
+        if not isinstance(item, dict) or set(item) != required:
+            raise DispatchSchemaError(f"{item_path} must contain exactly {sorted(required)}")
+        _enum(frozenset({"fatal", "material", "minor"}))(
+            item["severity"], f"{item_path}.severity"
+        )
+        for field, maximum in limits.items():
+            _s(maxlen=maximum)(item[field], f"{item_path}.{field}")
+
+
 def _typed_artifact_refs(value: Any, path: str) -> None:
     if not isinstance(value, list) or len(value) > 16:
         raise DispatchSchemaError(f"{path} must be an array of at most 16 references")
@@ -656,7 +824,12 @@ def _capability_receipt(value: Any, path: str) -> None:
         "results",
         "receipt_digest",
     }
-    if not isinstance(value, dict) or set(value) != required:
+    optional = {"observed_version"}
+    if (
+        not isinstance(value, dict)
+        or not required.issubset(value)
+        or set(value) - required - optional
+    ):
         raise DispatchSchemaError(f"{path} has invalid capability-receipt fields")
     if value["schema"] != "agent-mesh.capability-receipt.v1":
         raise DispatchSchemaError(f"{path}.schema is invalid")
@@ -665,6 +838,10 @@ def _capability_receipt(value: Any, path: str) -> None:
     _sha256_digest(value["drift_inputs_digest"], f"{path}.drift_inputs_digest")
     _sha256_digest(value["profile_digest"], f"{path}.profile_digest")
     _sha256_digest(value["receipt_digest"], f"{path}.receipt_digest")
+    if "observed_version" in value:
+        _s(maxlen=128, allow_empty=True)(
+            value["observed_version"], f"{path}.observed_version"
+        )
     results = value["results"]
     if not isinstance(results, list) or len(results) > 32:
         raise DispatchSchemaError(f"{path}.results must contain at most 32 items")
@@ -698,6 +875,79 @@ def _capability_receipt(value: Any, path: str) -> None:
         raise DispatchSchemaError(f"{path}.receipt_digest does not bind the receipt")
 
 
+def validate_capability_receipt(value: Any) -> None:
+    """Validate a detached capability receipt with the canonical closed schema."""
+
+    _capability_receipt(value, "capability_receipt")
+
+
+def governing_execution_contract_digest(value: dict[str, Any]) -> str:
+    """Return the schema-tagged revision digest for a governing execution contract."""
+
+    authority = {key: item for key, item in value.items() if key != "revision_sha256"}
+    return hashlib.sha256(
+        GOVERNING_EXECUTION_CONTRACT_SCHEMA.encode("utf-8")
+        + b"\0"
+        + json.dumps(authority, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def validate_governing_execution_contract(value: Any) -> None:
+    """Validate the closed D038 timeout/capability contract frozen in a v2 plan."""
+
+    required = {
+        "schema",
+        "effective_timeout_seconds",
+        "timeout_origin",
+        "preparation_budget_seconds",
+        "lease_margin_seconds",
+        "required_capabilities",
+        "original_capability_receipt_digest",
+        "revision_sha256",
+    }
+    if not isinstance(value, dict) or set(value) != required:
+        raise DispatchSchemaError("execution_contract has invalid fields")
+    if value["schema"] != GOVERNING_EXECUTION_CONTRACT_SCHEMA:
+        raise DispatchSchemaError("execution_contract.schema is invalid")
+    timeout = value["effective_timeout_seconds"]
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= GOVERNING_MAX_TIMEOUT_SECONDS:
+        raise DispatchSchemaError(
+            f"execution_contract.effective_timeout_seconds must be in [1, {GOVERNING_MAX_TIMEOUT_SECONDS}]"
+        )
+    if value["preparation_budget_seconds"] != GOVERNING_PREPARATION_BUDGET_SECONDS:
+        raise DispatchSchemaError("execution_contract.preparation_budget_seconds is invalid")
+    if value["lease_margin_seconds"] != GOVERNING_LEASE_MARGIN_SECONDS:
+        raise DispatchSchemaError("execution_contract.lease_margin_seconds is invalid")
+    origin = value["timeout_origin"]
+    if not isinstance(origin, dict) or set(origin) != {
+        "kind", "contract", "default_value_seconds"
+    }:
+        raise DispatchSchemaError("execution_contract.timeout_origin has invalid fields")
+    if origin["kind"] == "explicit_request":
+        if origin["contract"] is not None or origin["default_value_seconds"] is not None:
+            raise DispatchSchemaError("explicit timeout origin must not claim a default")
+    elif origin["kind"] == "surface_default":
+        if (
+            origin["contract"] != GOVERNING_TIMEOUT_DEFAULT_CONTRACT
+            or origin["default_value_seconds"] != GOVERNING_DEFAULT_TIMEOUT_SECONDS
+            or timeout != GOVERNING_DEFAULT_TIMEOUT_SECONDS
+        ):
+            raise DispatchSchemaError("surface-default timeout origin is invalid")
+    else:
+        raise DispatchSchemaError("execution_contract.timeout_origin.kind is invalid")
+    capabilities = value["required_capabilities"]
+    _str_array_free(max_items=32, maxlen=64)(capabilities, "execution_contract.required_capabilities")
+    if capabilities != sorted(capabilities):
+        raise DispatchSchemaError("execution_contract.required_capabilities must be sorted")
+    _sha256_digest(
+        value["original_capability_receipt_digest"],
+        "execution_contract.original_capability_receipt_digest",
+    )
+    _sha256_digest(value["revision_sha256"], "execution_contract.revision_sha256")
+    if value["revision_sha256"] != governing_execution_contract_digest(value):
+        raise DispatchSchemaError("execution_contract.revision_sha256 does not bind the contract")
+
+
 # --- per-kind schema: (required fields, optional fields) -> validators -------------------------
 _FieldMap = dict[str, Validator]
 
@@ -706,10 +956,74 @@ def _spec(required: _FieldMap, optional: _FieldMap | None = None) -> tuple[_Fiel
     return required, optional or {}
 
 
+def _review_flag_mcp_operation(value: Any, path: str) -> None:
+    fields = {"schema", "project_key", "store_id", "domain", "action", "actor",
+              "actor_instance_id", "authority_sha256", "operation_key",
+              "normalized_input_sha256"}
+    if type(value) is not dict or set(value) != fields:
+        raise DispatchSchemaError(f"{path} has invalid fields")
+    if (value["schema"] != "agent-mesh.mcp-operation.v1"
+            or value["domain"] != "review" or value["action"] != "flag"):
+        raise DispatchSchemaError(f"{path} has invalid operation identity")
+    for field in ("project_key", "store_id", "actor", "actor_instance_id", "operation_key"):
+        _s(maxlen=128)(value[field], f"{path}.{field}")
+    _sha256_digest(value["authority_sha256"], f"{path}.authority_sha256")
+    _sha256_digest(value["normalized_input_sha256"],
+                   f"{path}.normalized_input_sha256")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value["operation_key"]):
+        raise DispatchSchemaError(f"{path}.operation_key is invalid")
+
+
+def _review_flag_mcp_request(value: Any, path: str) -> None:
+    if (type(value) is not dict or set(value) != {"schema", "input"}
+            or value["schema"] != "agent-mesh.mcp-review-flag-request.v1"):
+        raise DispatchSchemaError(f"{path} is invalid")
+    request = value["input"]
+    if type(request) is not dict or set(request) != {
+            "operation_key", "response_id", "expected_revision_sha256",
+            "expected_lifecycle_version", "reason_code", "note"}:
+        raise DispatchSchemaError(f"{path}.input has invalid fields")
+    _s(maxlen=128)(request["operation_key"], f"{path}.input.operation_key")
+    _ID(request["response_id"], f"{path}.input.response_id")
+    _sha256_digest(request["expected_revision_sha256"],
+                   f"{path}.input.expected_revision_sha256")
+    _positive_int(request["expected_lifecycle_version"],
+                  f"{path}.input.expected_lifecycle_version")
+    _enum(ASSURANCE_LIFECYCLE_REASON_CODES - {"human_retirement"})(
+        request["reason_code"], f"{path}.input.reason_code")
+    _s(maxlen=512)(request["note"], f"{path}.input.note")
+    try:
+        if len(request["note"].encode("utf-8")) > 512:
+            raise DispatchSchemaError(f"{path}.input.note exceeds 512 UTF-8 bytes")
+    except UnicodeError:
+        raise DispatchSchemaError(f"{path}.input.note is not UTF-8") from None
+
+
 _UTC = _s(maxlen=40)
 _ID = _s(maxlen=128)
 
 _SCHEMA: dict[str, tuple[_FieldMap, _FieldMap]] = {
+    "mcp_dispatch_operation_admitted": _spec(
+        {
+            "mail_schema_version": _mail_schema_7,
+            "contract_version": _enum(frozenset({"mcp-dispatch-start.v1"})),
+            "parent_id": _mcp_operation_key,
+            "operation_key": _mcp_operation_key,
+            "project_key": _s(maxlen=128),
+            "store_id": _s(maxlen=128),
+            "actor_instance_id": _ID,
+            "authority_sha256": _sha256_digest,
+            "normalized_input_sha256": _sha256_digest,
+            "request_id": _ID,
+            "expected_request_revision_sha256": _sha256_digest,
+            "runtime_profile": _s(maxlen=128),
+            "expected_profile_sha256": _sha256_digest,
+            "policy_id": _mcp_operation_key,
+            "run_id": _mcp_operation_key,
+            "grant_revision_sha256": _sha256_digest,
+            "admitted_utc": _mcp_admitted_utc,
+        }
+    ),
     "dispatch_policy_frozen": _spec(
         {
             "contract_version": _enum(frozenset({"dispatch.v1"})),
@@ -757,6 +1071,7 @@ _SCHEMA: dict[str, tuple[_FieldMap, _FieldMap]] = {
             "policy_id": _ID,
             "policy_digest": _sha256_digest,
             "originating_response_id": _ID,
+            "inline_findings": _inline_review_findings,
             "supersedes_assurance_id": _ID,
             "supersedes_expected_version": _positive_int,
         },
@@ -771,7 +1086,9 @@ _SCHEMA: dict[str, tuple[_FieldMap, _FieldMap]] = {
             "reason_code": _enum(ASSURANCE_LIFECYCLE_REASON_CODES),
             "note": _s(maxlen=512),
             "operation_key": _sha256_digest,
-        }
+        },
+        {"mcp_operation": _review_flag_mcp_operation,
+         "mcp_request": _review_flag_mcp_request},
     ),
     "review_assurance_retired": _spec(
         {
@@ -823,6 +1140,7 @@ _SCHEMA: dict[str, tuple[_FieldMap, _FieldMap]] = {
             "runtime_profile": _s(maxlen=128),
             "effective_capability_evidence_digest": _sha256_digest,
             "capability_receipt": _capability_receipt,
+            "mail_schema_version": _mail_schema_6,
         },
     ),
     "dispatch_run_blocked": _spec(
@@ -873,7 +1191,8 @@ _SCHEMA: dict[str, tuple[_FieldMap, _FieldMap]] = {
             "cache_creation_input_tokens": _int_or_null,
             "total_input_tokens": _int_or_null,
             "completed_utc": _UTC,
-        }
+        },
+        {"native_attribution": _native_attribution},
     ),
     "dispatch_run_failed": _spec(
         {
@@ -884,6 +1203,7 @@ _SCHEMA: dict[str, tuple[_FieldMap, _FieldMap]] = {
         {
             "response_candidate_status": _enum(RESPONSE_CANDIDATE_STATUSES),
             "response_candidate_reason": _enum(RESPONSE_CANDIDATE_REASONS),
+            "native_attribution": _native_attribution,
         },
     ),
     "dispatch_run_terminated": _spec(
@@ -934,6 +1254,33 @@ def validate_dispatch_payload(kind: str, payload: Any) -> None:
     validators = {**required, **optional}
     for key, value in payload.items():
         validators[key](value, f"{kind}.payload.{key}")
+    if kind == "review_assurance_flagged":
+        has_operation = "mcp_operation" in payload
+        if has_operation != ("mcp_request" in payload):
+            raise DispatchSchemaError("review assurance MCP receipt is incomplete")
+        if has_operation:
+            operation = payload["mcp_operation"]
+            request = payload["mcp_request"]["input"]
+            try:
+                digest = hashlib.sha256(json.dumps(request, sort_keys=True,
+                    separators=(",", ":"), ensure_ascii=False,
+                    allow_nan=False).encode("utf-8")).hexdigest()
+                persistence_key = hashlib.sha256(json.dumps({
+                    "store_id": operation["store_id"],
+                    "actor_instance_id": operation["actor_instance_id"],
+                    "action": "flag", "operation_key": operation["operation_key"],
+                }, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False).encode("utf-8")).hexdigest()
+            except (UnicodeError, ValueError, TypeError):
+                raise DispatchSchemaError("review assurance MCP receipt is invalid") from None
+            if (operation["operation_key"] != request["operation_key"]
+                    or operation["normalized_input_sha256"] != digest
+                    or payload["operation_key"] != persistence_key
+                    or payload["response_id"] != request["response_id"]
+                    or payload["expected_version"] != request["expected_lifecycle_version"]
+                    or payload["reason_code"] != request["reason_code"]
+                    or payload["note"] != request["note"]):
+                raise DispatchSchemaError("review assurance MCP receipt does not bind the flag")
     # Cross-field: a superseded release MUST name the replacing run; other reasons must not.
     if kind == "dispatch_lease_released":
         reason = payload.get("reason")
@@ -953,6 +1300,10 @@ def validate_dispatch_payload(kind: str, payload: Any) -> None:
     ):
         raise DispatchSchemaError("dispatch_retry_exhausted attempt_number must equal max_attempts")
     if kind == "dispatch_policy_frozen":
+        if "governing_delivery" in payload["runtime_profile_revision"]:
+            raise DispatchSchemaError(
+                "ROUTE_UNSUPPORTED: dispatch.v1 cannot freeze a required governing-delivery profile"
+            )
         expected_digest = dispatch_policy_digest(payload)
         if payload["policy_digest"] != expected_digest:
             raise DispatchSchemaError(

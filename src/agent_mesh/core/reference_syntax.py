@@ -11,6 +11,9 @@ REFERENCE_TOKEN_PATTERN = (
     r"D\d+(?:-(?:[SB]\d+|[A-Z]))?(?:-§[A-Za-z0-9._-]+)?|"
     r"REQ-\d{8}T\d{6}Z-[A-Z0-9_-]+-\d{5}|"
     r"RES-\d{8}T\d{6}Z-[A-Z0-9_-]+-\d{5}|"
+    r"RUL-[0-9A-HJKMNP-TV-Z]{26}|"
+    r"HAC-[0-9A-HJKMNP-TV-Z]{26}|"
+    r"HOF-[0-9A-HJKMNP-TV-Z]{26}|"
     r"AI-\d{8}-\d{2,}|"
     r"FBK-[A-Za-z0-9][\w-]*|DI-[A-Za-z0-9][\w-]*|J-[A-Za-z0-9][\w-]*|"
     r"BKL-[A-Za-z0-9][\w-]*|IMP-[A-Za-z0-9][\w-]*"
@@ -49,6 +52,12 @@ def reference_kind(reference: str) -> str:
         return "request"
     if reference.startswith("RES-"):
         return "response"
+    if reference.startswith("RUL-"):
+        return "agent_ruling"
+    if reference.startswith("HAC-"):
+        return "human_action"
+    if reference.startswith("HOF-"):
+        return "handoff"
     if reference.startswith("BKL-"):
         return "backlog"
     if reference.startswith("AI-"):

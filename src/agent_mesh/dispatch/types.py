@@ -73,6 +73,7 @@ class RunPlan:
     runtime_profile: str = ""
     effective_capability_evidence_digest: str = ""
     capability_receipt: dict = field(default_factory=dict)
+    execution_contract: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,7 @@ class AgentLaunchResult:
     stderr: str = ""
     duration_seconds: float = 0.0
     metadata: dict[str, object] = field(default_factory=dict)
+    native_attribution: dict[str, object] | None = None
 
     def metadata_repr(self) -> str:
         """Stable string representation for log/event assertions without stream bodies."""

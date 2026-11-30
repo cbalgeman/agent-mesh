@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import hashlib
 import importlib.metadata
+import io
 import json
 import math
 import os
 import re
 import secrets
+import select
 import shlex
+import stat
 import sys
 import time
 from datetime import UTC, datetime
@@ -20,7 +24,7 @@ from typing import Any
 import tempfile
 from zoneinfo import ZoneInfo
 
-from agent_mesh import __version__
+from agent_mesh import __version__, document_library
 from agent_mesh.adoption import (
     CONTRACT_TARGETS,
     AdoptionContractError,
@@ -48,21 +52,37 @@ from agent_mesh.core.decision_schema import (
     DECISION_BODY_FORMAT_CUSTOM,
     DECISION_BODY_FORMAT_GENERATED_V1,
     DECISION_BODY_FORMAT_UNKNOWN,
+    DECISION_CONTRACT_VERSION,
     DECISION_TIERS,
     DecisionBodyIntegrityError,
     DecisionVerificationError,
     applicability_scope_for,
+    bind_decision_file_evidence,
     decision_applicability_issues,
     decision_completeness_issues,
+    decision_file_evidence_references,
     generated_decision_body,
     decision_review_progress,
     decision_revision_digest,
+    decision_verification_from_projection,
     normalize_decision_assumptions,
     normalize_decision_review_policy,
     normalize_decision_strings,
     normalize_decision_verification,
+    normalize_decision_file_evidence_reference,
     parse_decision_evidence_entries,
     read_verified_decision_body,
+    validate_decision_file_evidence_revision_reason,
+)
+from agent_mesh.core.decision_invariants import (
+    DECISION_INVARIANT_ACTIVATION_EVENT,
+    DECISION_INVARIANT_SCHEMA,
+    DecisionInvariantError,
+    invariant_activation_acceptance_issues,
+    invariant_contract_activation,
+    invariant_contract_self_check,
+    invariant_resolution_issues,
+    normalize_decision_invariants,
 )
 from agent_mesh.core.decision_applicability import DecisionPathError, normalize_candidate_paths
 from agent_mesh.core.decision_context import (
@@ -80,6 +100,7 @@ from agent_mesh.core.git_changes import (
     GitChangeRequestError,
     GitChangeUnavailable,
     collect_git_changes,
+    capture_git_snapshot_identity,
     read_bounded_git_diff_paths,
     read_bounded_git_tracked_paths,
 )
@@ -88,11 +109,57 @@ from agent_mesh.core.agent_instances import (
     AgentInstanceError,
     bind_agent_instance,
     normalize_new_instance_handle,
+    reduce_agent_instances,
     resolve_agent_instance_from_records,
     resolve_authoring_actor,
     reset_agent_instance,
     selected_agent_instance,
     validate_external_session_ref_digest,
+)
+from agent_mesh.core.agent_rulings import (
+    AGENT_RULING_SCHEMA,
+    AgentRulingSchemaError,
+    AgentRulingStopLine,
+    append_agent_ruling_event,
+    normalize_request_ruling_scope,
+)
+from agent_mesh.core.backlog_attention import (
+    BACKLOG_HUMAN_ATTENTION_SCHEMA,
+)
+from agent_mesh.core.backlog_tracking import (
+    BACKLOG_TRACKING_EVENT_KIND,
+    BACKLOG_TRACKING_MAIL_SCHEMA_VERSION,
+    BACKLOG_TRACKING_SCHEMA,
+    EMPTY_REVISION_SHA256 as EMPTY_BACKLOG_TRACKING_REVISION,
+    BacklogTrackingError,
+    append_backlog_tracking_control,
+    backlog_projection_revision_sha256,
+    backlog_tracking_context,
+    backlog_tracking_revision_sha256,
+    normalize_backlog_tracking_payload,
+)
+from agent_mesh.core.backlog_referrals_v2 import target_item_id_for_referral
+from agent_mesh.core.human_actions import (
+    EMPTY_REVISION_SHA256,
+    HUMAN_ACTION_CONFIG_SCHEMA,
+    HUMAN_ACTION_MAINTENANCE_SCHEMA,
+    HUMAN_ACTION_SCHEMA,
+    HUMAN_ACTION_SCHEMA_V2,
+    HUMAN_ACTION_SCHEMA_V3,
+    HUMAN_ACTION_RESPONSE_SCHEMA_V3,
+    HumanActionSchemaError,
+    HumanActionStopLine,
+    append_human_action_event,
+    human_action_response_schema,
+    require_human_action_write_readiness,
+)
+from agent_mesh.core.human_action_writer import HumanActionWriterError
+from agent_mesh.core.handoff import (
+    HANDOFF_SCHEMA,
+    MAX_HANDOFF_RENDER_BYTES,
+    HandoffSchemaError,
+    HandoffStopLine,
+    append_handoff,
 )
 from agent_mesh.core.provenance import BODY_AUTHORITY_VALUES, BODY_FIDELITY_VALUES
 from agent_mesh.core.events import (
@@ -122,6 +189,12 @@ from agent_mesh.core.reference_syntax import (
 )
 from agent_mesh.core.recovery import recover
 from agent_mesh.core.workflow_origin import WORKFLOW_ORIGINS, refs_with_workflow_origin
+from agent_mesh.core.write_contract import (
+    WriteOperation,
+    WriteOperationError,
+    find_write_operation,
+    prepare_write_operation,
+)
 from agent_mesh.project_registry import (
     ProjectRegistryError,
     RegisteredProject,
@@ -130,13 +203,16 @@ from agent_mesh.project_registry import (
     list_registered_projects_bounded,
     prepare_project_unregistration,
     register_project,
+    read_project_registry_snapshot,
     registry_path,
     resolve_registered_project,
+    validate_registered_project_storage,
 )
 from agent_mesh.skill import SUPPORTED_TARGETS, UnknownTargetError, render_skill
 from agent_mesh.store.rebuild import (
     BACKLOG_ID_COLLISION,
     DECISION_ID_RE,
+    PROJECTION_VERSION,
     AgentInstanceStopLine,
     BacklogStopLine,
     DecisionStopLine,
@@ -155,6 +231,14 @@ from agent_mesh.store.sqlite import (
 from agent_mesh.store.read_model import ReadModelUnavailable, open_read_model
 from agent_mesh.views import locate_message, render_all
 from agent_mesh.dispatch.local_driver import scaffold_project_local_driver
+from agent_mesh.workbench_freshness import WorkbenchCodeError, workbench_code_fingerprint
+from agent_mesh.workbench_routes import (
+    WORKBENCH_DETAIL_MODES,
+    WORKBENCH_RECORD_VIEWS,
+    WORKBENCH_VIEWS,
+    WorkbenchRouteError,
+    build_workbench_route_url,
+)
 
 MAX_DECISION_CHECK_TEXT_BYTES = 16 * 1024
 MAX_REFERENCE_CHECK_FILE_BYTES = 4 * 1024 * 1024
@@ -164,24 +248,236 @@ MAX_REFERENCE_CHECK_PATH_BYTES = 4_096
 MAX_REFERENCE_CHECK_FILESYSTEM_ENTRIES = 50_000
 MAX_REFERENCE_CHECK_FILESYSTEM_SECONDS = 5.0
 REF_RE = REFERENCE_RE
+WRITE_RECEIPT_SCHEMA = "agent-mesh.write-receipt.v1"
+WRITE_ERROR_SCHEMA = "agent-mesh.cli-error.v1"
+WRITE_EXIT_INVALID = 2
+WRITE_EXIT_UNAVAILABLE = 3
+WRITE_EXIT_NOT_FOUND = 4
+WRITE_EXIT_INCOMPLETE = 5
+WRITE_EXIT_COMMITTED_DERIVATION_UNAVAILABLE = 6
+WRITE_EXIT_INDETERMINATE = 7
+WRITE_EXIT_CONFLICT = 8
+_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|bearer|password|secret)"
+    r"(\s*[=:]\s*)([^\s,;&]+)"
+)
+_CREDENTIAL_TOKEN_RE = re.compile(
+    r"(?i)\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}")
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")
+
+RULING_SCOPE_HELP = """\
+Ruling authority example (save as ruling-scope.json or pass with --ruling-scope-json):
+  {
+    "schema": "agent-mesh.open-request-ruling-scope.v1",
+    "instance_handle": "claude-chief",
+    "allowed_dispositions": ["advice_only", "action_requires_separate_mandate"],
+    "targets": [{"kind": "repository_path", "path": "src/example.py"}]
+  }
+
+The REQ is the authority record. A harness-native session message may wake the
+addressed instance, but it does not replace the scoped REQ.
+"""
+
+RULING_CONTENT_HELP = """\
+Content-file example (the CLI supplies schema, authority_basis, work_ref,
+operation_key, and revision_sha256):
+  {
+    "question": "Which bounded implementation should this lane use?",
+    "ruling": "Reuse the existing projection boundary.",
+    "targets": [{"kind": "repository_path", "path": "src/example.py"}],
+    "reversibility": "fully_reversible",
+    "disposition": "advice_only",
+    "assumptions": ["The projection remains the canonical read surface."],
+    "assumptions_none": false,
+    "rationale": "This keeps one authoritative store."
+  }
+
+Use agent-q rulings authority <REQ-ID> --json to obtain the exact authority
+revision. The request must still be open when a ruling is recorded or revised.
+"""
+
+HUMAN_ACTION_CREATE_CONTENT_HELP = """\
+Content JSON accepted by --json or --file:
+  Required: recipient, kind, reason, ask, consequence, source_ref
+  Optional: recommendation, choice_options, recommended_choice_id,
+            questions (v2 grouped choice, 2-6 questions),
+            assumption_refs, local_assumptions, evidence_refs, blockers,
+            initial_attention, urgency
+
+Evidence uses --action-schema agent-mesh.human-action.v3, --media PATH (repeatable),
+or --text-diff PATH --artifact-revision REV with explicitly selected
+--text-diff-asset PATH for each asset. V3 writes remain separately disabled until
+their installed-reader contract is qualified; existing v2 enablement is separate.
+
+--action-schema explicitly selects v1 (default) or v2. V2 preserves multiline
+authored text and accepts grouped questions; v2 writes remain disabled until
+installed-reader compatibility is verified.
+
+The CLI supplies these fields; omit them from content JSON:
+  schema, configuration_revision_sha256, operation_key, revision_sha256,
+  expected_revision_sha256, revision_reason, human_authority_mode,
+  human_authority_revision, human_source
+
+--from takes a participant, not an AI-agent instance handle. When global
+--instance is bound, omit --from and Agent Mesh derives the owning participant.
+Repeating that same bound public handle is accepted as redundant input.
+
+Canonical-reference domains are singular values even though query subcommands
+are plural: decision, backlog, request, response, review_assurance,
+human_action, agent_ruling, handoff.
+
+Suggest A0 proactively when known facts warrant it, not to meet a quota or from
+blocking_now alone. A validated direct blocker on admitted work that can wait
+until the next review is A1.
+
+Hypothetical A0 content fragment (not a current ask):
+  {
+    "ask": "Confirm renewal of the test certificate.",
+    "consequence": "Missing the provider cutoff cancels the booked test slot.",
+    "initial_attention": {
+      "code": "A0",
+      "reason": "Known provider cutoff: 2026-11-20 10:00 PST; next review: 2026-11-20 14:00 PST."
+    }
+  }
+
+Complete A1 action example (replace IDs and digests with agent-q read values):
+  {
+    "recipient": "human",
+    "kind": "action",
+    "reason": "A human-only credential step blocks admitted release work.",
+    "ask": "Complete the provider credential grant.",
+    "consequence": "The release remains blocked until the grant is recorded.",
+    "source_ref": {
+      "kind": "canonical_reference",
+      "domain": "backlog",
+      "public_id": "BKL-20260920-01",
+      "revision_sha256": "<64 lowercase hex>"
+    },
+    "blockers": [{
+      "blocked_ref": {
+        "kind": "canonical_reference",
+        "domain": "decision",
+        "public_id": "D029",
+        "revision_sha256": "<64 lowercase hex>"
+      },
+      "reason": "D029 implementation cannot continue until the grant is complete."
+    }],
+    "initial_attention": {
+      "code": "A1",
+      "reason": "Active admitted work is waiting on this human-only step."
+    },
+    "urgency": {
+      "value": "blocking_now",
+      "reason": "The active release lane cannot proceed independently."
+    }
+  }
+
+Complete typed-choice fields (merge with the required fields above and use
+kind "choice"):
+  {
+    "choice_options": [
+      {"id":"approve","label":"Approve","description":"Proceed with the bounded change."},
+      {"id":"defer","label":"Defer","description":"Keep the current behavior for now."}
+    ],
+    "recommendation": "Proceed with the bounded change.",
+    "recommended_choice_id": "approve",
+    "initial_attention": {
+      "code": "A2",
+      "reason": "Ready for the next review window."
+    }
+  }
+
+A choice without choice_options requests a free-form answer. Every typed option
+requires id, label, and description; supply two to eight options.
+"""
+
+
+class CliWriteError(RuntimeError):
+    """Stable write-side failure suitable for text or machine rendering."""
+
+    def __init__(
+        self,
+        code: str,
+        detail: str,
+        *,
+        exit_code: int = WRITE_EXIT_INVALID,
+        outcome: str = "not_committed",
+    ) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.exit_code = exit_code
+        self.outcome = outcome
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    machine_parse = "--output=json" in raw_argv or any(
+        raw_argv[index : index + 2] == ["--output", "json"]
+        for index in range(max(0, len(raw_argv) - 1))
+    )
+    private_attribution_parse = "native-attribution" in raw_argv
     try:
-        args = parser.parse_args(argv)
+        if machine_parse or private_attribution_parse:
+            with contextlib.redirect_stderr(io.StringIO()):
+                args = parser.parse_args(raw_argv)
+        else:
+            args = parser.parse_args(raw_argv)
     except SystemExit as exc:
-        return int(exc.code or 0)
+        exit_code = int(exc.code or 0)
+        if private_attribution_parse and exit_code:
+            _native_attribution_error("CLI_ARGUMENT_INVALID", output="json" if machine_parse else "text")
+            return WRITE_EXIT_INVALID
+        if machine_parse and exit_code:
+            print(
+                json.dumps(
+                    {
+                        "schema": WRITE_ERROR_SCHEMA,
+                        "ok": False,
+                        "code": "CLI_ARGUMENT_INVALID",
+                        "message": "command arguments are invalid; inspect the command help",
+                        "exit_code": WRITE_EXIT_INVALID,
+                        "outcome": "not_committed",
+                        "recovery": {"help_argv": ["agent-mesh", "--help"]},
+                    },
+                    sort_keys=True,
+                )
+            )
+            return WRITE_EXIT_INVALID
+        return exit_code
     explicit_instance = getattr(args, "instance", None) or ""
     if INSTANCE_ID_RE.fullmatch(selected_agent_instance(explicit_instance)):
-        print(
-            "agent-mesh: raw AI instance IDs are diagnostic-only; use the instance handle",
-            file=sys.stderr,
+        return _emit_cli_error(
+            args,
+            code="AGENT_INSTANCE_HANDLE_REQUIRED",
+            detail="raw AI instance IDs are diagnostic-only; use the public instance handle",
+            exit_code=WRITE_EXIT_INVALID,
         )
-        return 2
     instance_token = bind_agent_instance(getattr(args, "instance", None))
     try:
         return int(args.func(args))
+    except CliWriteError as exc:
+        return _emit_cli_error(
+            args,
+            code=exc.code,
+            detail=exc.detail,
+            exit_code=exc.exit_code,
+            outcome=exc.outcome,
+        )
+    except WriteOperationError as exc:
+        return _emit_cli_error(
+            args,
+            code=exc.code,
+            detail=exc.detail,
+            exit_code=(
+                WRITE_EXIT_CONFLICT
+                if exc.code == "WRITE_OPERATION_CONFLICT"
+                else WRITE_EXIT_INVALID
+            ),
+        )
     except AdoptionContractError as exc:
         print(f"agent-mesh: {exc}", file=sys.stderr)
         return 2
@@ -189,6 +485,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"agent-mesh check decisions: invalid request: {exc}", file=sys.stderr)
         return 2
     except (GitChangeUnavailable, ReadModelUnavailable) as exc:
+        if _machine_write_output(args):
+            return _emit_cli_error(
+                args,
+                code="CONTEXT_UNAVAILABLE",
+                detail=str(exc),
+                exit_code=WRITE_EXIT_UNAVAILABLE,
+            )
         if getattr(args, "func", None) is cmd_check_decisions and getattr(args, "json", False):
             mode = str(getattr(args, "mode", "full"))
             base = getattr(args, "base", None)
@@ -207,23 +510,517 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"agent-mesh check decisions: context unavailable: {exc}", file=sys.stderr)
         return 3
-    except (AgentInstanceError, ConfigError, DecisionVerificationError) as exc:
-        print(f"agent-mesh: {exc}", file=sys.stderr)
-        return 2
+    except (
+        AgentInstanceError,
+        AgentRulingSchemaError,
+        HumanActionSchemaError,
+        BacklogTrackingError,
+        HandoffSchemaError,
+        ConfigError,
+        document_library.DocumentLibraryError,
+        DecisionVerificationError,
+        HumanActionWriterError,
+    ) as exc:
+        code, exit_code = _classify_write_error(str(exc))
+        return _emit_cli_error(
+            args,
+            code=code,
+            detail=str(exc),
+            exit_code=exit_code,
+        )
     except ProjectRegistryError as exc:
-        print(f"agent-mesh: {exc}", file=sys.stderr)
-        return 2
-    except (AgentInstanceStopLine, DecisionStopLine) as exc:
+        return _emit_cli_error(
+            args,
+            code="INVALID_SELECTOR",
+            detail=str(exc),
+            exit_code=WRITE_EXIT_INVALID,
+        )
+    except AgentRulingStopLine as exc:
+        return _emit_cli_error(
+            args,
+            code=exc.code,
+            detail=exc.detail,
+            exit_code=WRITE_EXIT_INVALID,
+        )
+    except (
+        AgentInstanceStopLine,
+        HumanActionStopLine,
+        HandoffStopLine,
+        DecisionStopLine,
+    ) as exc:
         print(f"agent-mesh: {exc.code}: {exc.detail}", file=sys.stderr)
         return 1
     except BacklogStopLine as exc:
         print(f"agent-mesh: {exc.code}: {exc.detail}", file=sys.stderr)
         return 1
     except EventProtocolError as exc:
-        print(f"agent-mesh: {exc}", file=sys.stderr)
-        return 2
+        detail = str(exc)
+        if detail.startswith("AGENT_RULING_") and ":" in detail:
+            ruling_code, _separator, ruling_detail = detail.partition(":")
+            return _emit_cli_error(
+                args,
+                code=ruling_code,
+                detail=ruling_detail.strip() or ruling_code,
+                exit_code=WRITE_EXIT_INVALID,
+            )
+        return _emit_cli_error(
+            args,
+            code=(
+                "AGENT_INSTANCE_REQUIRED"
+                if detail.startswith("AGENT_INSTANCE_REQUIRED:")
+                else "CANONICAL_APPEND_REJECTED"
+            ),
+            detail=detail,
+            exit_code=WRITE_EXIT_INVALID,
+        )
+    except (OSError, UnicodeError) as exc:
+        return _emit_cli_error(
+            args,
+            code="INPUT_FILE_UNAVAILABLE",
+            detail=str(exc),
+            exit_code=WRITE_EXIT_INVALID,
+        )
     finally:
         reset_agent_instance(instance_token)
+
+
+def _machine_write_output(args: argparse.Namespace) -> bool:
+    return getattr(args, "output", "text") == "json"
+
+
+def _classify_write_error(detail: str) -> tuple[str, int]:
+    lowered = detail.lower()
+    if detail.startswith("AGENT_INSTANCE_REQUIRED:"):
+        return "AGENT_INSTANCE_REQUIRED", WRITE_EXIT_INVALID
+    if detail.startswith("AGENT_INSTANCE_REQUIRED:"):
+        return "AGENT_INSTANCE_REQUIRED", WRITE_EXIT_INVALID
+    if "not found" in lowered or "unknown:" in lowered:
+        return "NOT_FOUND", WRITE_EXIT_NOT_FOUND
+    if "must look like" in lowered or "invalid selector" in lowered:
+        return "INVALID_SELECTOR", WRITE_EXIT_INVALID
+    if "unavailable" in lowered:
+        return "CONTEXT_UNAVAILABLE", WRITE_EXIT_UNAVAILABLE
+    if "incomplete" in lowered:
+        return "CONTEXT_INCOMPLETE", WRITE_EXIT_INCOMPLETE
+    return "INVALID_REQUEST", WRITE_EXIT_INVALID
+
+
+def _emit_cli_error(
+    args: argparse.Namespace,
+    *,
+    code: str,
+    detail: str,
+    exit_code: int,
+    outcome: str = "not_committed",
+) -> int:
+    recovery = _error_recovery(args, code=code, detail=detail)
+    if _machine_write_output(args):
+        safe_detail = _safe_receipt_detail(detail)
+        print(
+            json.dumps(
+                {
+                    "schema": WRITE_ERROR_SCHEMA,
+                    "ok": False,
+                    "code": code,
+                    "message": safe_detail,
+                    "exit_code": exit_code,
+                    "outcome": outcome,
+                    "recovery": recovery,
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"agent-mesh: {code}: {detail}", file=sys.stderr)
+        if recovery.get("binding_argv_prefix"):
+            print(
+                "agent-mesh: bind this command with: " + " ".join(recovery["binding_argv_prefix"]),
+                file=sys.stderr,
+            )
+    return exit_code
+
+
+def _safe_receipt_detail(detail: str) -> str:
+    value = _URL_USERINFO_RE.sub(r"\1[redacted]@", str(detail))
+    value = _BEARER_TOKEN_RE.sub("Bearer [redacted]", value)
+    value = _CREDENTIAL_ASSIGNMENT_RE.sub(r"\1\2[redacted]", value)
+    return _CREDENTIAL_TOKEN_RE.sub("[redacted-token]", value)
+
+
+def _error_recovery(args: argparse.Namespace, *, code: str, detail: str) -> dict[str, Any]:
+    help_argv = ["agent-mesh", str(getattr(args, "command", ""))]
+    if getattr(args, "command", "") == "ruling" and getattr(args, "ruling_command", ""):
+        help_argv.append(str(args.ruling_command))
+    help_argv.append("--help")
+    recovery: dict[str, Any] = {"help_argv": help_argv}
+    if code in {
+        "WRITE_OUTCOME_INDETERMINATE",
+        "WRITE_OPERATION_CONFLICT",
+        "CONTEXT_UNAVAILABLE",
+        "CONTEXT_INCOMPLETE",
+    }:
+        recovery["verify_argv"] = ["agent-q", "verify-chain"]
+    operation_key = str(getattr(args, "operation_key", "") or "").strip()
+    if operation_key and code != "WRITE_OPERATION_KEY_INVALID":
+        recovery["retry"] = {
+            "operation_key": operation_key,
+            "instruction": "rerun the same command only with identical normalized input",
+        }
+    if code in {"AGENT_INSTANCE_REQUIRED", "AGENT_INSTANCE_HANDLE_REQUIRED"} or detail.startswith(
+        "AGENT_INSTANCE_REQUIRED:"
+    ):
+        recovery.update(
+            _instance_binding_recovery(detail, identifier=str(getattr(args, "instance", "") or ""))
+        )
+    if code.startswith("AGENT_RULING_AUTHORITY_"):
+        request_id = str(getattr(args, "request_id", "") or "").strip()
+        if request_id:
+            recovery["inspect_authority_argv"] = [
+                "agent-q",
+                "rulings",
+                "authority",
+                request_id,
+                "--json",
+            ]
+        if code in {
+            "AGENT_RULING_AUTHORITY_REQUEST_UNKNOWN",
+            "AGENT_RULING_AUTHORITY_REQUEST_CLOSED",
+            "AGENT_RULING_AUTHORITY_SCOPE_MISSING",
+            "AGENT_RULING_AUTHORITY_EXPIRED",
+        }:
+            handle = selected_agent_instance() or "<your-public-handle>"
+            recovery["create_scoped_request_argv_prefix"] = [
+                "agent-mesh",
+                "--instance",
+                handle,
+                "request",
+                "--to-instance",
+                handle,
+                "--ruling-scope-file",
+                "<ruling-scope.json>",
+                "--operation-key",
+                "<stable-key>",
+                "--output",
+                "json",
+            ]
+    return recovery
+
+
+def _instance_binding_recovery(detail: str, *, identifier: str = "") -> dict[str, Any]:
+    match = re.search(r"participant ['\"]([^'\"]+)['\"]", detail)
+    participant = match.group(1) if match else ""
+    handles: list[str] = []
+    if participant:
+        try:
+            config = load_config()
+            instances = reduce_agent_instances(read_event_records(config.events_path))
+            if identifier and identifier in instances:
+                participant = instances[identifier].participant
+            handles = sorted(
+                instance.label
+                for instance in instances.values()
+                if instance.participant == participant and instance.status == "active"
+            )
+        except (AgentInstanceError, ConfigError, OSError):
+            handles = []
+    selected = handles[0] if len(handles) == 1 else "<your-public-handle>"
+    result: dict[str, Any] = {
+        "binding_argv_prefix": ["agent-mesh", "--instance", selected],
+        "binding_env": {"name": "AGENT_MESH_INSTANCE_ID", "value": selected},
+    }
+    if handles:
+        result["active_public_handles"] = handles
+    return result
+
+
+def _read_required_body(value: str | None, *, label: str) -> str:
+    """Read an explicit body or immediately inspect already-readable stdin."""
+
+    if value is not None:
+        return value
+    if sys.stdin.isatty():
+        raise CliWriteError(
+            "INPUT_BODY_REQUIRED",
+            f"{label} is required as an argument or piped stdin",
+        )
+    try:
+        fileno = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            body = sys.stdin.read()
+        except (OSError, RuntimeError) as exc:
+            raise CliWriteError(
+                "INPUT_BODY_REQUIRED",
+                f"{label} is required as an argument or already-readable piped stdin",
+            ) from exc
+    else:
+        try:
+            readable, _, _ = select.select([fileno], [], [], 0)
+        except (OSError, ValueError) as exc:
+            raise CliWriteError(
+                "INPUT_BODY_REQUIRED",
+                f"{label} is required as an argument or already-readable piped stdin",
+            ) from exc
+        if not readable:
+            raise CliWriteError(
+                "INPUT_BODY_REQUIRED",
+                f"{label} is required; stdin has no data ready and was not read",
+            )
+        mode = os.fstat(fileno).st_mode
+        if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            chunks: list[bytes] = []
+            was_blocking = os.get_blocking(fileno)
+            try:
+                os.set_blocking(fileno, False)
+                while True:
+                    try:
+                        chunk = os.read(fileno, 64 * 1024)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            finally:
+                os.set_blocking(fileno, was_blocking)
+            try:
+                body = b"".join(chunks).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise CliWriteError(
+                    "INPUT_BODY_INVALID",
+                    f"{label} piped on stdin must be valid UTF-8",
+                ) from exc
+        else:
+            body = sys.stdin.read()
+    if not body.strip():
+        raise CliWriteError("INPUT_BODY_REQUIRED", f"{label} must not be empty")
+    return body
+
+
+def _operation_from_args(
+    args: argparse.Namespace,
+    *,
+    domain: str,
+    action: str,
+    input_value: Any,
+) -> WriteOperation | None:
+    return prepare_write_operation(
+        domain=domain,
+        action=action,
+        key=getattr(args, "operation_key", None),
+        input_value=input_value,
+    )
+
+
+def _event_payload_with_operation(
+    payload: dict[str, Any], operation: WriteOperation | None
+) -> dict[str, Any]:
+    bound = dict(payload)
+    if operation is not None:
+        bound["write_operation"] = operation.to_payload()
+    return bound
+
+
+def _canonical_event_after_write(
+    config: AgentMeshConfig,
+    *,
+    event: Event,
+    operation: WriteOperation | None,
+    lock_handle: Any,
+    before_append: Any = None,
+) -> tuple[dict[str, Any], bool, bool]:
+    """Append once, or recover the exact committed operation after interruption.
+
+    Returns ``(canonical_event, created_now, derived_state_available)``. The
+    caller must hold the repository mesh lock continuously.
+    """
+
+    recover(config.events_path, config.agent_dir)
+    existing = find_write_operation(read_event_records(config.events_path), operation)
+    if existing is not None:
+        try:
+            rebuild_all(config)
+        except Exception:
+            return dict(existing), False, False
+        return dict(existing), False, True
+    if before_append is not None:
+        before_append()
+    bound_event = Event(
+        event_id=event.event_id,
+        schema_version=event.schema_version,
+        occurred_utc=event.occurred_utc,
+        event_seq=event.event_seq,
+        actor=event.actor,
+        actor_instance_id=event.actor_instance_id,
+        kind=event.kind,
+        entity_id=event.entity_id,
+        thread_id=event.thread_id,
+        prev_event_hash=event.prev_event_hash,
+        payload=_event_payload_with_operation(event.payload, operation),
+    )
+    try:
+        result = append_event(config.events_path, bound_event, lock_acquired=True)
+        return result.event.to_dict(), True, True
+    except Exception as exc:
+        try:
+            recover(config.events_path, config.agent_dir)
+            records = read_event_records(config.events_path)
+            committed = (
+                find_write_operation(records, operation)
+                if operation is not None
+                else next(
+                    (
+                        record
+                        for record in records
+                        if record.get("event_id") == bound_event.event_id
+                    ),
+                    None,
+                )
+            )
+        except Exception as recovery_exc:
+            raise CliWriteError(
+                "WRITE_OUTCOME_INDETERMINATE",
+                "append failed and canonical recovery could not prove whether it committed",
+                exit_code=WRITE_EXIT_INDETERMINATE,
+                outcome="indeterminate",
+            ) from recovery_exc
+        if committed is None:
+            if isinstance(
+                exc,
+                (
+                    AgentInstanceStopLine,
+                    AgentRulingStopLine,
+                    HumanActionStopLine,
+                    HandoffStopLine,
+                    DecisionStopLine,
+                    BacklogStopLine,
+                    ConfigError,
+                    EventProtocolError,
+                    WriteOperationError,
+                ),
+            ):
+                raise
+            raise CliWriteError(
+                "WRITE_OUTCOME_INDETERMINATE",
+                "append failed and recovery found no canonical event, but the failure "
+                "did not prove a pre-append validation boundary",
+                exit_code=WRITE_EXIT_INDETERMINATE,
+                outcome="indeterminate",
+            ) from exc
+        try:
+            rebuild_all(config)
+        except Exception:
+            return dict(committed), True, False
+        return dict(committed), True, True
+
+
+def _emit_write_receipt(
+    args: argparse.Namespace,
+    config: AgentMeshConfig,
+    *,
+    record: dict[str, Any],
+    domain: str,
+    action: str,
+    identifier: str,
+    created: bool,
+    derived_state_available: bool,
+    text_result: str,
+) -> int:
+    outcome = "committed" if derived_state_available else "committed_derived_state_unavailable"
+    if _machine_write_output(args):
+        print(
+            json.dumps(
+                {
+                    "schema": WRITE_RECEIPT_SCHEMA,
+                    "ok": derived_state_available,
+                    "outcome": outcome,
+                    "committed": True,
+                    "derived_state": ("available" if derived_state_available else "unavailable"),
+                    "domain": domain,
+                    "action": action,
+                    "id": identifier,
+                    "event_id": str(record.get("event_id") or ""),
+                    "event_seq": record.get("event_seq"),
+                    "created": created,
+                    "operation_key": getattr(args, "operation_key", None),
+                    "project": {
+                        "key": str(config.project_key),
+                        "store_id": str(config.store_id),
+                    },
+                    "next": _write_receipt_next(
+                        domain=domain,
+                        identifier=identifier,
+                        store_id=str(config.store_id),
+                        operation_key=str(getattr(args, "operation_key", "") or ""),
+                        derived_state_available=derived_state_available,
+                    ),
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        print(text_result)
+        if not derived_state_available:
+            print(
+                "agent-mesh: WRITE_COMMITTED_DERIVED_STATE_UNAVAILABLE: "
+                f"canonical event {record.get('event_id', '')} committed; repair or rebuild "
+                "the derived state before retrying with changed input",
+                file=sys.stderr,
+            )
+    return 0 if derived_state_available else WRITE_EXIT_COMMITTED_DERIVATION_UNAVAILABLE
+
+
+def _write_receipt_next(
+    *,
+    domain: str,
+    identifier: str,
+    store_id: str,
+    operation_key: str,
+    derived_state_available: bool,
+) -> dict[str, Any]:
+    if domain in {"request", "reply"}:
+        inspect_argv = ["agent-q", "packet", "--id", identifier]
+        view, record_type = "messages", "message"
+    elif domain == "decision":
+        inspect_argv = ["agent-q", "decisions", "show", identifier]
+        view, record_type = "decisions", "decision"
+    elif domain == "agent_ruling":
+        inspect_argv = [
+            "agent-q",
+            "rulings",
+            "show",
+            identifier,
+            "--history",
+            "--json",
+        ]
+        view, record_type = "decisions", "agent_ruling"
+    else:
+        inspect_argv = ["agent-q", "backlog", "get", identifier]
+        view, record_type = "backlog", "backlog"
+    result: dict[str, Any] = {
+        "inspect_argv": inspect_argv,
+        "workbench_argv": [
+            "agent-mesh",
+            "workbench",
+            "link",
+            "--repo-id",
+            store_id,
+            "--view",
+            view,
+            "--record-type",
+            record_type,
+            "--record",
+            identifier,
+        ],
+    }
+    if operation_key:
+        result["retry"] = {
+            "operation_key": operation_key,
+            "instruction": "rerun the same command only with identical normalized input",
+        }
+    if not derived_state_available:
+        result["recovery_argv"] = ["agent-q", "rebuild", "--all"]
+        result["verify_argv"] = ["agent-q", "verify-chain"]
+    return result
 
 
 def _rebuild_all_locked(config):
@@ -248,6 +1045,7 @@ def _authoring_actor(config: AgentMeshConfig, *, explicit_actor: str | None = No
         read_event_records(config.events_path),
         default_actor=config.default_sender,
         explicit_actor=explicit_actor,
+        configured_participants=config.participants,
     )
 
 
@@ -294,8 +1092,89 @@ def _cross_project_authoring_actor(
     return target_instance.participant, target_instance.label
 
 
+def _add_write_contract_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--operation-key",
+        help="stable retry key; reuse only with byte-equivalent normalized input",
+    )
+    parser.add_argument(
+        "--output",
+        choices=("text", "json"),
+        default="text",
+        help="render the human result or a versioned machine receipt",
+    )
+
+
+def _native_attribution_error(code: str, *, output: str = "text") -> None:
+    from agent_mesh.core.external_attribution_diagnostics import external_attribution_diagnostic
+
+    diagnostic = external_attribution_diagnostic(code, phase="preparation")
+    if output == "json":
+        print(json.dumps({
+            "schema": WRITE_ERROR_SCHEMA, "ok": False, "code": diagnostic["code"],
+            "message": diagnostic["next_action"], "exit_code": WRITE_EXIT_INVALID,
+            "outcome": "not_committed", "recovery": {"help_argv": diagnostic["inspection_ref"]},
+            "diagnostic": diagnostic,
+        }, sort_keys=True))
+    else:
+        print(
+            f"{diagnostic['code']}: {diagnostic['next_action']}\n"
+            f"Inspect: {' '.join(diagnostic['inspection_ref'])}",
+            file=sys.stderr,
+        )
+
+
+def cmd_native_attribution_disabled(args: argparse.Namespace) -> int:
+    _native_attribution_error("EXTERNAL_NATIVE_ATTRIBUTION_WRITER_DISABLED", output=args.output)
+    return 2
+
+
+def cmd_native_attribution_prepare(args: argparse.Namespace) -> int:
+    from agent_mesh.core.external_native_attribution import (
+        ExternalNativeAttributionError,
+        validate_external_native_attribution_event,
+        validate_external_native_attribution_references,
+    )
+    try:
+        # Do not echo file content, raw values, paths or JSON parser diagnostics.
+        with args.file.open("rb") as handle:
+            raw = handle.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("candidate exceeds size bound")
+        payload = validate_external_native_attribution_event(
+            "external_native_attribution_" + args.kind,
+            json.loads(raw), binding_id=args.binding_id,
+        )
+        config = load_config()
+        with open_read_model(config) as snapshot:
+            if "binding" in payload:
+                validate_external_native_attribution_references(
+                    snapshot.conn, payload["binding"], receiving_store_id=config.store_id,
+                )
+        print(json.dumps({"schema": "agent-mesh.external-attribution-preparation.v1",
+                          "schema_valid": True, "references_checked": "binding" in payload,
+                          "lifecycle_checked": False, "conflicts_checked": False,
+                          "committed": False,
+                          "authoring_authority": False, "writer_enabled": False,
+                          "binding_id": args.binding_id, "payload": payload}, sort_keys=True))
+        return 0
+    except ExternalNativeAttributionError as exc:
+        _native_attribution_error(exc.code, output=args.output)
+        return 2
+    except (OSError, ValueError, TypeError):
+        _native_attribution_error("INVALID_DIGEST_ONLY_CANDIDATE", output=args.output)
+        return 2
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-mesh")
+    parser = argparse.ArgumentParser(
+        prog="agent-mesh",
+        description="Create and update canonical Agent Mesh coordination records.",
+        epilog=(
+            "Create: agent-mesh request --to AGENT TITLE BODY | Record work: agent-mesh "
+            "backlog create --title TITLE | Inspect safely with agent-q search TEXT"
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "--instance",
@@ -303,8 +1182,41 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    init = sub.add_parser("init")
+    attribution = sub.add_parser(
+        "native-attribution", help="prepare digest-only external membership evidence",
+    )
+    attribution_sub = attribution.add_subparsers(dest="attribution_command", required=True)
+    prepare_attribution = attribution_sub.add_parser(
+        "prepare", help="validate a structured candidate without authoring authority or append",
+    )
+    prepare_attribution.add_argument("--binding-id", required=True)
+    prepare_attribution.add_argument("--kind", choices=("bound", "corrected", "retired"), required=True)
+    prepare_attribution.add_argument("--file", type=Path, required=True,
+                                     help="closed event payload with precomputed digests only")
+    prepare_attribution.add_argument("--output", choices=("text", "json"), default="text",
+                                     help="error format; successful preparation always returns JSON")
+    prepare_attribution.set_defaults(func=cmd_native_attribution_prepare)
+    for action in ("bind", "correct", "retire"):
+        disabled_attribution = attribution_sub.add_parser(
+            action, help="unavailable: external attribution writers remain disabled",
+            description=(
+                "Unavailable: external attribution writers remain disabled. "
+                "Use agent-mesh native-attribution prepare --help to inspect candidate validation."
+            ),
+        )
+        disabled_attribution.add_argument("--output", choices=("text", "json"), default="text",
+                                          help="render actionable errors as text or JSON")
+        disabled_attribution.set_defaults(func=cmd_native_attribution_disabled)
+
+    init = sub.add_parser("init", help="initialize Agent Mesh in the current repository")
     init.add_argument("--participants", default="user,agent")
+    init.add_argument(
+        "--human-approvers",
+        help=(
+            "comma-separated configured participants authorized for direct-human "
+            "decision approval; required when creating a project"
+        ),
+    )
     init.add_argument("--default-recipient")
     init.add_argument("--default-sender")
     init.add_argument(
@@ -336,7 +1248,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     instance_sub = instance.add_subparsers(dest="instance_command", required=True)
 
-    instance_register = instance_sub.add_parser("register")
+    instance_register = instance_sub.add_parser(
+        "register", help="register a durable public instance handle"
+    )
     instance_register.add_argument("--participant", required=True)
     instance_register.add_argument("--provider", required=True)
     register_handle = instance_register.add_mutually_exclusive_group(required=True)
@@ -355,7 +1269,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     instance_register.set_defaults(func=cmd_instance_register)
 
-    instance_update = instance_sub.add_parser("update")
+    instance_update = instance_sub.add_parser(
+        "update", help="revise public instance metadata with a reason"
+    )
     instance_update.add_argument("identifier")
     instance_update.add_argument("--reason", required=True)
     update_handle = instance_update.add_mutually_exclusive_group()
@@ -367,7 +1283,9 @@ def _build_parser() -> argparse.ArgumentParser:
     instance_update.add_argument("--actor")
     instance_update.set_defaults(func=cmd_instance_update)
 
-    instance_retire = instance_sub.add_parser("retire")
+    instance_retire = instance_sub.add_parser(
+        "retire", help="retire one public instance handle with a reason"
+    )
     instance_retire.add_argument("identifier")
     instance_retire.add_argument("--reason", required=True)
     instance_retire.add_argument("--actor")
@@ -431,6 +1349,7 @@ def _build_parser() -> argparse.ArgumentParser:
     drivers_sub = drivers.add_subparsers(dest="driver_command", required=True)
     driver_scaffold = drivers_sub.add_parser(
         "scaffold",
+        help="create a fail-closed project-local driver skeleton",
         description="Create a new fail-closed project-local one-shot driver skeleton.",
     )
     driver_scaffold.add_argument("--id", required=True, dest="driver_id")
@@ -480,8 +1399,16 @@ def _build_parser() -> argparse.ArgumentParser:
     promote_request.add_argument("--feature", default="")
     _add_workflow_origin_argument(promote_request)
     promote_request.add_argument("--ref", action="append", default=[])
+    promote_request.add_argument(
+        "--decision-ref",
+        action="append",
+        default=[],
+        metavar="DECISION_ID",
+        help="attach an exact current-project decision ID as a typed reference; may repeat",
+    )
     promote_request.add_argument("--response-mode", choices=("single", "multi"), default="single")
     _add_promotion_provenance_arguments(promote_request)
+    _add_write_contract_arguments(promote_request)
     promote_request.add_argument("title")
     promote_request.add_argument("body", nargs="?")
     promote_request.set_defaults(func=cmd_promote_request)
@@ -494,68 +1421,119 @@ def _build_parser() -> argparse.ArgumentParser:
     promote_response.add_argument("--from", dest="sender")
     _add_workflow_origin_argument(promote_response)
     promote_response.add_argument("--ref", action="append", default=[])
+    promote_response.add_argument(
+        "--decision-ref",
+        action="append",
+        default=[],
+        metavar="DECISION_ID",
+        help="attach an exact current-project decision ID as a typed reference; may repeat",
+    )
     _add_promotion_provenance_arguments(promote_response)
+    _add_write_contract_arguments(promote_response)
     promote_response.add_argument("parent_id")
     promote_response.add_argument("summary")
     promote_response.add_argument("details", nargs="?")
     promote_response.set_defaults(func=cmd_promote_response)
 
-    request = sub.add_parser("request")
+    request = sub.add_parser(
+        "request",
+        help="create a durable work request",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=RULING_SCOPE_HELP,
+    )
     request.add_argument("--from", dest="sender")
     request.add_argument("--to")
     request.add_argument("--to-instance", action="append", default=[])
     request.add_argument("--feature", default="")
     _add_workflow_origin_argument(request)
     request.add_argument("--ref", action="append", default=[])
+    request.add_argument(
+        "--decision-ref",
+        action="append",
+        default=[],
+        metavar="DECISION_ID",
+        help="attach an exact current-project decision ID as a typed reference; may repeat",
+    )
     request.add_argument("--response-mode", choices=("single", "multi"), default="single")
+    ruling_scope = request.add_mutually_exclusive_group()
+    ruling_scope.add_argument(
+        "--ruling-scope-json",
+        help="optional open-request agent-ruling authority as a closed JSON object",
+    )
+    ruling_scope.add_argument(
+        "--ruling-scope-file",
+        type=Path,
+        help="read optional open-request agent-ruling authority from a JSON file",
+    )
     _add_provenance_arguments(request)
+    _add_write_contract_arguments(request)
     request.add_argument("title")
     request.add_argument("body", nargs="?")
     request.set_defaults(func=cmd_request)
 
-    reply = sub.add_parser("reply")
+    reply = sub.add_parser("reply", help="post a material response to a request or response")
     reply.add_argument("--from", dest="sender")
     _add_workflow_origin_argument(reply)
     reply.add_argument("--ref", action="append", default=[])
+    reply.add_argument(
+        "--decision-ref",
+        action="append",
+        default=[],
+        metavar="DECISION_ID",
+        help="attach an exact current-project decision ID as a typed reference; may repeat",
+    )
     _add_provenance_arguments(reply)
+    _add_write_contract_arguments(reply)
     reply.add_argument("parent_id")
     reply.add_argument("summary")
     reply.add_argument("details", nargs="?")
     reply.set_defaults(func=cmd_reply)
 
-    respond = sub.add_parser("respond")
+    respond = sub.add_parser("respond", help="alias for posting a material response")
     respond.add_argument("--from", dest="sender")
     _add_workflow_origin_argument(respond)
     respond.add_argument("--ref", action="append", default=[])
+    respond.add_argument(
+        "--decision-ref",
+        action="append",
+        default=[],
+        metavar="DECISION_ID",
+        help="attach an exact current-project decision ID as a typed reference; may repeat",
+    )
     _add_provenance_arguments(respond)
+    _add_write_contract_arguments(respond)
     respond.add_argument("parent_id")
     respond.add_argument("summary")
     respond.add_argument("details", nargs="?")
     respond.set_defaults(func=cmd_reply)
 
-    resolve = sub.add_parser("resolve")
+    resolve = sub.add_parser("resolve", help="close one request with a reason")
     resolve.add_argument("--actor", default=None)
     resolve.add_argument("request_id")
     resolve.add_argument("reason")
     resolve.set_defaults(func=cmd_resolve)
 
-    reopen = sub.add_parser("reopen")
+    reopen = sub.add_parser("reopen", help="reopen one closed request with a reason")
     reopen.add_argument("--actor", default=None)
     reopen.add_argument("request_id")
     reopen.add_argument("reason")
     reopen.set_defaults(func=cmd_reopen)
 
-    locate = sub.add_parser("locate")
+    locate = sub.add_parser("locate", help="locate one message in a rendered view")
     locate.add_argument("message_id")
     locate.set_defaults(func=cmd_locate)
 
-    status = sub.add_parser("status")
+    status = sub.add_parser("status", help="show projected repository counts")
     status.set_defaults(func=cmd_status)
 
-    decision = sub.add_parser("decision")
+    decision = sub.add_parser("decision", help="propose and maintain governed decisions")
     decision_sub = decision.add_subparsers(dest="decision_command", required=True)
-    propose = decision_sub.add_parser("propose")
-    propose.add_argument("--id", required=True, dest="human_id")
+    propose = decision_sub.add_parser("propose", help="propose a decision for human review")
+    propose.add_argument(
+        "--id",
+        dest="human_id",
+        help="optional D-number; omit to allocate the next canonical ID",
+    )
     propose.add_argument("--title", required=True)
     propose.add_argument("--tier", required=True, choices=DECISION_TIERS)
     propose.add_argument(
@@ -585,6 +1563,14 @@ def _build_parser() -> argparse.ArgumentParser:
             "environment assignments are rejected"
         ),
     )
+    propose.add_argument(
+        "--verification-definitions-file",
+        type=Path,
+        help=(
+            "JSON file containing complete agent-mesh.decision-verification.v1 "
+            "definitions; cannot be combined with --verification"
+        ),
+    )
     propose.add_argument("--from-file", type=Path)
     propose.add_argument("--context", default="")
     propose.add_argument("--decision", default="")
@@ -596,11 +1582,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="add an assumption statement; repeat to assign stable A1, A2, ... identities",
     )
     propose.add_argument(
+        "--invariants-file",
+        type=Path,
+        help="JSON file containing the complete optional structured invariants array",
+    )
+    propose.add_argument(
         "--evidence",
         action="append",
         default=[],
         metavar="KIND=REFERENCE",
-        help="add typed evidence; repeat for every reference",
+        help=(
+            "add typed evidence; repeat for every reference. test_artifact and "
+            "reference_screenshot accept a repository-relative PATH or an exact "
+            "PATH@sha256:DIGEST binding"
+        ),
     )
     propose.add_argument(
         "--required-reviewer",
@@ -613,6 +1608,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help="approvals required from the required-reviewer set; defaults to all",
     )
+    _add_write_contract_arguments(propose)
     propose.set_defaults(func=cmd_decision_propose)
 
     amend = decision_sub.add_parser(
@@ -688,6 +1684,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="remove all verification commands; cannot be combined with --verification",
     )
     amend.add_argument(
+        "--verification-definitions-file",
+        type=Path,
+        help=(
+            "replace verification with complete agent-mesh.decision-verification.v1 "
+            "definitions; cannot be combined with --verification"
+        ),
+    )
+    amend.add_argument(
         "--tag",
         action="append",
         help="replace tags; repeat for every tag to retain",
@@ -704,10 +1708,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     amend.add_argument("--clear-assumptions", action="store_true")
     amend.add_argument(
+        "--invariants-file",
+        type=Path,
+        help="replace the complete structured invariants array from JSON",
+    )
+    amend.add_argument("--clear-invariants", action="store_true")
+    amend.add_argument(
         "--evidence",
         action="append",
         metavar="KIND=REFERENCE",
-        help="replace evidence; repeat for every reference to retain",
+        help=(
+            "replace evidence; repeat for every reference to retain. File evidence "
+            "is rebound to current bytes, and --reason must name any prior file "
+            "reference that changes or is removed"
+        ),
     )
     amend.add_argument("--clear-evidence", action="store_true")
     amend.add_argument(
@@ -726,7 +1740,20 @@ def _build_parser() -> argparse.ArgumentParser:
     amend.add_argument("--decision")
     amend.set_defaults(func=cmd_decision_amend)
 
-    accept = decision_sub.add_parser("accept")
+    activate_invariants = decision_sub.add_parser(
+        "activate-invariants",
+        help="activate structured invariants after direct human acceptance",
+        description=(
+            "Run the installed invariant V1 self-check and record the prospective "
+            "activation boundary. This is a one-time direct-human action."
+        ),
+    )
+    activate_invariants.add_argument("--by", required=True)
+    activate_invariants.set_defaults(func=cmd_decision_activate_invariants)
+
+    accept = decision_sub.add_parser(
+        "accept", help="direct-human approval of one proposed decision"
+    )
     accept.add_argument("identifier")
     accept.add_argument(
         "--by",
@@ -740,25 +1767,314 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     accept.set_defaults(func=cmd_decision_accept)
 
-    revisit = decision_sub.add_parser("revisit")
+    revisit = decision_sub.add_parser(
+        "revisit", help="return one accepted decision to proposed review"
+    )
     revisit.add_argument("identifier")
     revisit.add_argument("--reason", required=True)
     revisit.add_argument("--assumption")
     revisit.add_argument("--new-decision-id")
     revisit.set_defaults(func=cmd_decision_revisit)
 
-    supersede = decision_sub.add_parser("supersede")
+    supersede = decision_sub.add_parser(
+        "supersede", help="supersede one decision with another exact decision"
+    )
     supersede.add_argument("old_id")
     supersede.add_argument("--by", required=True, dest="new_id")
     supersede.add_argument("--migration-notes")
     supersede.set_defaults(func=cmd_decision_supersede)
 
-    retire = decision_sub.add_parser("retire")
+    retire = decision_sub.add_parser("retire", help="retire one governed decision")
     retire.add_argument("identifier")
     retire.add_argument("--reason", required=True)
     retire.set_defaults(func=cmd_decision_retire)
 
-    backlog = sub.add_parser("backlog")
+    ruling = sub.add_parser(
+        "ruling",
+        help="record bounded operational judgments under exact request authority",
+    )
+    ruling_sub = ruling.add_subparsers(dest="ruling_command", required=True)
+    ruling_record = ruling_sub.add_parser(
+        "record",
+        help="record a ruling under exact open-request authority",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=RULING_CONTENT_HELP,
+    )
+    ruling_record.add_argument("--from", dest="actor")
+    ruling_record.add_argument("--request", required=True, dest="request_id")
+    ruling_record.add_argument("--authority-revision", required=True)
+    ruling_record.add_argument("--operation-key", required=True)
+    ruling_record.add_argument(
+        "--output",
+        choices=("text", "json"),
+        default="text",
+        help="render the human result or a versioned machine receipt",
+    )
+    _add_json_payload_arguments(ruling_record)
+    ruling_record.set_defaults(func=cmd_ruling_record)
+    ruling_revise = ruling_sub.add_parser(
+        "revise",
+        help="append a revised ruling under the same authority",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=RULING_CONTENT_HELP,
+    )
+    ruling_revise.add_argument("ruling_id")
+    ruling_revise.add_argument("--from", dest="actor")
+    ruling_revise.add_argument("--request", required=True, dest="request_id")
+    ruling_revise.add_argument("--authority-revision", required=True)
+    ruling_revise.add_argument("--expected-revision", required=True)
+    ruling_revise.add_argument("--reason", required=True)
+    ruling_revise.add_argument("--operation-key", required=True)
+    ruling_revise.add_argument(
+        "--output",
+        choices=("text", "json"),
+        default="text",
+        help="render the human result or a versioned machine receipt",
+    )
+    _add_json_payload_arguments(ruling_revise)
+    ruling_revise.set_defaults(func=cmd_ruling_revise)
+    ruling_withdraw = ruling_sub.add_parser(
+        "withdraw", help="withdraw one agent ruling without deleting history"
+    )
+    ruling_withdraw.add_argument("ruling_id")
+    ruling_withdraw.add_argument("--from", dest="actor")
+    ruling_withdraw.add_argument("--expected-revision", required=True)
+    ruling_withdraw.add_argument("--reason", required=True)
+    ruling_withdraw.add_argument("--operation-key", required=True)
+    ruling_withdraw.set_defaults(func=cmd_ruling_withdraw)
+    for name, handler in (
+        ("acknowledge", cmd_ruling_acknowledge),
+        ("challenge", cmd_ruling_challenge),
+    ):
+        ruling_human = ruling_sub.add_parser(
+            name, help=f"record direct-human {name} of one ruling revision"
+        )
+        ruling_human.add_argument("ruling_id")
+        ruling_human.add_argument("--by", required=True)
+        ruling_human.add_argument("--expected-revision", required=True)
+        ruling_human.add_argument("--reason", required=True)
+        ruling_human.add_argument("--operation-key", required=True)
+        ruling_human.set_defaults(func=handler)
+
+    human_action = sub.add_parser(
+        "human-action",
+        help="configure and record bounded asks for the Needs You workflow",
+    )
+    human_action_sub = human_action.add_subparsers(dest="human_action_command", required=True)
+    human_writer_enable = human_action_sub.add_parser(
+        "writer-enable", help="interactively admit the selected project's v2/v3 writer"
+    )
+    human_writer_enable.add_argument("--by", required=True)
+    human_writer_enable.add_argument("--preview-revision", required=True)
+    human_writer_enable.add_argument("--reason", required=True)
+    human_writer_enable.add_argument("--operation-key", required=True)
+    human_writer_enable.add_argument("--scope-file", type=Path)
+    human_writer_enable.add_argument("--governing-repo", type=Path)
+    human_writer_enable.add_argument("--fixture-file", type=Path)
+    human_writer_enable.add_argument(
+        "--experience-session", type=Path,
+        help="explicit selector for an already-authorized disposable Safari fixture tab",
+    )
+    human_writer_enable.set_defaults(func=cmd_human_action_writer_enable)
+    human_writer_disable = human_action_sub.add_parser(
+        "writer-disable", help="interactively revoke the selected project's v2/v3 writer"
+    )
+    human_writer_disable.add_argument("--by", required=True)
+    human_writer_disable.add_argument("--expected-capability-revision", required=True)
+    human_writer_disable.add_argument("--reason", required=True)
+    human_writer_disable.add_argument("--operation-key", required=True)
+    human_writer_disable.set_defaults(func=cmd_human_action_writer_disable)
+    human_writer_experience = human_action_sub.add_parser(
+        "writer-experience-serve",
+        help="serve an explicitly authorized disposable grouped-answer experience fixture",
+    )
+    human_writer_experience.add_argument("--by", required=True)
+    human_writer_experience.add_argument("--session-root", type=Path, required=True)
+    human_writer_experience.add_argument("--golden-fixture-root", type=Path, required=True)
+    human_writer_experience.add_argument("--scope-file", type=Path, required=True)
+    human_writer_experience.add_argument("--port", type=int, required=True)
+    human_writer_experience.add_argument("--safari-window", type=int, required=True)
+    human_writer_experience.add_argument("--safari-tab", type=int, required=True)
+    human_writer_experience.set_defaults(func=cmd_human_action_writer_experience_serve)
+    human_configure = human_action_sub.add_parser(
+        "configure", help="configure opt-in human-action recipients and curators"
+    )
+    human_configure.add_argument("--by", required=True)
+    human_configure.add_argument("--expected-revision", default=EMPTY_REVISION_SHA256)
+    human_configure.add_argument("--operation-key", required=True)
+    _add_json_payload_arguments(human_configure)
+    human_configure.set_defaults(func=cmd_human_action_configure)
+    human_create = human_action_sub.add_parser(
+        "create",
+        help="create one bounded human action from exact source work",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=HUMAN_ACTION_CREATE_CONTENT_HELP,
+    )
+    human_create.add_argument(
+        "--from",
+        dest="actor",
+        help=(
+            "authoring participant; omit when global --instance is bound because "
+            "its owning participant is derived"
+        ),
+    )
+    human_create.add_argument("--configuration-revision", required=True)
+    human_create.add_argument("--action-schema", choices=(HUMAN_ACTION_SCHEMA, HUMAN_ACTION_SCHEMA_V2, HUMAN_ACTION_SCHEMA_V3), default=HUMAN_ACTION_SCHEMA)
+    human_create.add_argument("--operation-key", required=True)
+    _add_json_payload_arguments(human_create)
+    _add_human_action_evidence_arguments(human_create)
+    human_create.set_defaults(func=cmd_human_action_create)
+    human_revise = human_action_sub.add_parser("revise", help="append a revised human action")
+    human_revise.add_argument("action_id")
+    human_revise.add_argument("--from", dest="actor")
+    human_revise.add_argument("--configuration-revision", required=True)
+    human_revise.add_argument("--action-schema", choices=(HUMAN_ACTION_SCHEMA, HUMAN_ACTION_SCHEMA_V2, HUMAN_ACTION_SCHEMA_V3), default=HUMAN_ACTION_SCHEMA)
+    human_revise.add_argument("--expected-revision", required=True)
+    human_revise.add_argument("--reason", required=True)
+    human_revise.add_argument("--operation-key", required=True)
+    _add_json_payload_arguments(human_revise)
+    _add_human_action_evidence_arguments(human_revise)
+    human_revise.set_defaults(func=cmd_human_action_revise)
+    for maintenance_name, handler in (
+        ("maintain-revise", cmd_human_action_maintain_revise),
+        ("maintain-withdraw", cmd_human_action_maintain_withdraw),
+    ):
+        maintenance = human_action_sub.add_parser(
+            maintenance_name, help="maintain a pending ask within the existing curator role"
+        )
+        maintenance.add_argument("action_id")
+        maintenance.add_argument("--from", dest="actor")
+        maintenance.add_argument("--expected-store", required=True)
+        maintenance.add_argument("--configuration-revision", required=True)
+        maintenance.add_argument("--expected-revision", required=True)
+        maintenance.add_argument("--expected-curation-revision", required=True)
+        maintenance.add_argument("--reason", required=True)
+        maintenance.add_argument("--operation-key", required=True)
+        if maintenance_name == "maintain-revise":
+            _add_json_payload_arguments(maintenance)
+        maintenance.set_defaults(func=handler)
+    human_respond = human_action_sub.add_parser(
+        "respond", help="record the direct human response to one action"
+    )
+    human_respond.add_argument("action_id")
+    human_respond.add_argument("--by", required=True)
+    human_respond.add_argument("--configuration-revision", required=True)
+    human_respond.add_argument("--expected-revision", required=True)
+    human_response_value = human_respond.add_mutually_exclusive_group(required=True)
+    human_response_value.add_argument("--response")
+    human_response_value.add_argument(
+        "--choice",
+        help="select one exact typed option ID from the current action revision",
+    )
+    human_response_value.add_argument(
+        "--answers-json",
+        help="JSON array of {question_id,selected_choice_id} for every current question in order; no labels or partial answers",
+    )
+    human_respond.add_argument(
+        "--reason",
+        default="",
+        help="optional closing note retained with the exact response",
+    )
+    human_respond.add_argument("--operation-key", required=True)
+    human_respond.set_defaults(func=cmd_human_action_respond)
+    human_curate = human_action_sub.add_parser(
+        "curate", help="assign bounded attention ordering without answering"
+    )
+    human_curate.add_argument("action_id")
+    human_curate.add_argument("--from", dest="actor")
+    human_curate.add_argument("--by")
+    human_curate.add_argument("--configuration-revision", required=True)
+    human_curate.add_argument("--expected-revision", required=True)
+    human_curate.add_argument("--expected-curation-revision", required=True)
+    human_curate.add_argument("--attention", choices=("A0", "A1", "A2", "A3", "A4"), required=True)
+    human_curate.add_argument("--relative-order", type=int, default=0)
+    human_curate.add_argument("--reason", required=True)
+    human_curate.add_argument("--operation-key", required=True)
+    human_curate.set_defaults(func=cmd_human_action_curate)
+    for name, handler in (
+        ("withdraw", cmd_human_action_withdraw),
+        ("reopen", cmd_human_action_reopen),
+        ("release-pin", cmd_human_action_release_pin),
+    ):
+        transition = human_action_sub.add_parser(
+            name, help=f"mark one human action as {name} without deleting history"
+        )
+        transition.add_argument("action_id")
+        transition.add_argument("--from", dest="actor")
+        transition.add_argument("--by")
+        transition.add_argument("--configuration-revision", required=True)
+        transition.add_argument("--expected-revision", required=True)
+        transition.add_argument("--reason", required=True)
+        transition.add_argument("--operation-key", required=True)
+        transition.set_defaults(func=handler)
+
+    handoff = sub.add_parser(
+        "handoff",
+        help="write an immutable bounded work-resume packet",
+    )
+    handoff_sub = handoff.add_subparsers(dest="handoff_command", required=True)
+    handoff_write = handoff_sub.add_parser(
+        "write", help="write one immutable bounded handoff from closed JSON"
+    )
+    handoff_write.add_argument("--from", dest="actor")
+    handoff_write.add_argument("--operation-key", required=True)
+    handoff_write.add_argument(
+        "--capture-git",
+        action="store_true",
+        help="bind the current HEAD and complete index identity",
+    )
+    _add_json_payload_arguments(handoff_write)
+    handoff_write.set_defaults(func=cmd_handoff_write)
+    handoff_save = handoff_sub.add_parser(
+        "save",
+        help="save one checkpoint with automatically bound references and lane continuity",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Example checkpoint.json:
+{
+  "lane": "release",
+  "objective": "Finish the bounded release checks.",
+  "verified_completed_summary": "No work is claimed complete.",
+  "verified_completed": [],
+  "stop_line": "No publication or approval occurred.",
+  "open_questions": [],
+  "next_safe_action": "Run the focused verification.",
+  "refs": ["BKL-..."],
+  "user_steering": ["Keep one checkpoint."],
+  "acceptance_criteria": ["The focused verification passes."],
+  "constraints": ["Human approval remains human-only."],
+  "next_work": [{
+    "action": "Run the focused verification.",
+    "reason": "It is the next bounded gate.",
+    "backlog_ref": "BKL-...",
+    "unresolved_reason": ""
+  }]
+}
+
+Save it with:
+  agent-mesh handoff save --operation-key <stable-key> --file checkpoint.json
+""",
+    )
+    handoff_preview = handoff_sub.add_parser(
+        "preview", help="estimate the bounded resume view before saving a checkpoint"
+    )
+    handoff_preview.add_argument(
+        "--max-bytes", type=int, default=MAX_HANDOFF_RENDER_BYTES,
+        help="byte budget for the resume JSON and Markdown views",
+    )
+    handoff_preview.set_defaults(func=cmd_handoff_preview)
+    for command in (handoff_save, handoff_preview):
+        command.add_argument("--from", dest="actor")
+        command.add_argument(
+            "--operation-key", required=True, help="stable key for this save; reuse on retries"
+        )
+        command.add_argument(
+            "--expected-head", help="optional exact prior HOF ID, or none for the first checkpoint"
+        )
+        command.add_argument("--capture-git", action="store_true")
+        _add_json_payload_arguments(command)
+    handoff_save.set_defaults(func=cmd_handoff_save)
+
+    backlog = sub.add_parser("backlog", help="create and maintain durable backlog work")
     backlog_sub = backlog.add_subparsers(dest="backlog_command", required=True)
 
     backlog_fields = argparse.ArgumentParser(add_help=False)
@@ -780,6 +2096,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     backlog_fields.add_argument("--lane")
     backlog_fields.add_argument("--notes")
+    attention_group = backlog_fields.add_mutually_exclusive_group()
+    attention_group.add_argument(
+        "--requires-human-attention",
+        metavar="RECIPIENT",
+        help="legacy flag; new escalations require a typed ask (agent-mesh human-action create --help)",
+    )
+    attention_group.add_argument(
+        "--clear-human-attention",
+        action="store_true",
+        help="deliberately remove this backlog item from human Attention",
+    )
+    backlog_fields.add_argument(
+        "--attention-reason",
+        help="required one-line reason for adding or removing human Attention",
+    )
     _add_workflow_origin_argument(backlog_fields)
     backlog_fields.add_argument(
         "--ref",
@@ -788,6 +2119,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="structured ref as type:value; may be repeated",
     )
     _add_json_payload_arguments(backlog_fields)
+    _add_write_contract_arguments(backlog_fields)
 
     backlog_create = backlog_sub.add_parser(
         "create",
@@ -806,6 +2138,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     backlog_upsert = backlog_sub.add_parser(
         "upsert",
+        help="compatibility upsert with collision-safe create semantics",
         parents=[backlog_fields],
         description=(
             "Compatibility/import surface. An explicit --id may only import a missing "
@@ -821,6 +2154,35 @@ def _build_parser() -> argparse.ArgumentParser:
         help="missing imported item ID; existing items require backlog update",
     )
     backlog_upsert.set_defaults(func=cmd_backlog_upsert, backlog_write_mode="upsert")
+
+    def add_backlog_tracking_control(command: str, *, operation: str, help_text: str) -> None:
+        control = backlog_sub.add_parser(command, help=help_text)
+        control.add_argument("item_id", metavar="BKL-ID")
+        control.add_argument("--by", required=True, help="configured human recipient")
+        control.add_argument("--reason", required=True, help="one-line reason for this control")
+        control.add_argument(
+            "--operation-key",
+            required=True,
+            help="unique stable key; reuse only for an identical retry",
+        )
+        control.add_argument("--output", choices=("text", "json"), default="text")
+        control.set_defaults(func=cmd_backlog_tracking_control, tracking_operation=operation)
+
+    add_backlog_tracking_control(
+        "track",
+        operation="track",
+        help_text="request non-actionable human tracking of one backlog item",
+    )
+    add_backlog_tracking_control(
+        "untrack",
+        operation="withdraw_tracking",
+        help_text="withdraw your exact active backlog tracking request",
+    )
+    add_backlog_tracking_control(
+        "withdraw-legacy-attention",
+        operation="withdraw_legacy",
+        help_text="withdraw an exact legacy backlog attention flag addressed to you",
+    )
 
     backlog_refer = backlog_sub.add_parser(
         "refer",
@@ -846,6 +2208,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="promote onto a reviewed duplicate instead of creating another target item",
     )
     backlog_refer.add_argument("--actor")
+    backlog_refer.add_argument(
+        "--participant-attribution-v2",
+        action="store_true",
+        help=(
+            "preview the D035 participant-attributed operation; apply remains disabled "
+            "until reviewed reader fences and separate human activation are installed"
+        ),
+    )
     referral_write = backlog_refer.add_mutually_exclusive_group()
     referral_write.add_argument(
         "--apply",
@@ -859,15 +2229,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     backlog_refer.set_defaults(func=cmd_backlog_refer)
 
-    backlog_link = backlog_sub.add_parser("link")
+    backlog_link = backlog_sub.add_parser(
+        "link", help="link one backlog item to an exact typed reference"
+    )
     backlog_link.add_argument("--actor")
     backlog_link.add_argument("--allow-missing-item", action="store_true")
     backlog_link.add_argument("item_id")
     backlog_link.add_argument("ref_type")
     backlog_link.add_argument("ref_value")
+    _add_write_contract_arguments(backlog_link)
     backlog_link.set_defaults(func=cmd_backlog_link)
 
-    backlog_record = backlog_sub.add_parser("record")
+    backlog_record = backlog_sub.add_parser(
+        "record", help="append an event to one backlog item's history"
+    )
     backlog_record.add_argument("--actor")
     backlog_record.add_argument(
         "--detail", action="append", default=[], help="audit detail as key=value; may be repeated"
@@ -876,11 +2251,12 @@ def _build_parser() -> argparse.ArgumentParser:
     backlog_record.add_argument("--details-file", type=Path)
     backlog_record.add_argument("item_id")
     backlog_record.add_argument("event_type")
+    _add_write_contract_arguments(backlog_record)
     backlog_record.set_defaults(func=cmd_backlog_record)
 
-    check = sub.add_parser("check")
+    check = sub.add_parser("check", help="run bounded repository contract checks")
     check_sub = check.add_subparsers(dest="check_command", required=True)
-    refs = check_sub.add_parser("refs")
+    refs = check_sub.add_parser("refs", help="check typed references in explicit files or stdin")
     refs.add_argument("--paths", default="**/*")
     refs.add_argument("--ci-mode", choices=("pr", "full"), default="full")
     refs.add_argument("--base", default="main")
@@ -897,6 +2273,7 @@ def _build_parser() -> argparse.ArgumentParser:
     refs.set_defaults(func=cmd_check_refs)
     decision_check = check_sub.add_parser(
         "decisions",
+        help="check decisions applicable to Git changes or explicit paths",
         description=(
             "Evaluate applicable decisions against one local Git change set. "
             "Version 0.4.x results are advisory and never execute stored verification."
@@ -930,7 +2307,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "run a small local agent-mesh workbench or manage its automatic per-user service"
         ),
     )
-    workbench.add_argument("workbench_mode", nargs="?", choices=("service",))
+    workbench.add_argument("workbench_mode", nargs="?", choices=("service", "link"))
     workbench.add_argument(
         "service_action",
         nargs="?",
@@ -953,9 +2330,91 @@ def _build_parser() -> argparse.ArgumentParser:
         help="loopback port (default: 8765 manual, 8767 automatic service)",
     )
     workbench.add_argument("--open", action="store_true", help="open the workbench in a browser")
+    workbench.add_argument("--counts-store-id", help="private counts: exact selected store ID (direct start or service install/repair)")
+    workbench.add_argument("--counts-recipient", help="private counts: explicit queue participant (direct start or service install/repair)")
+    workbench.add_argument("--disable-counts", action="store_true", help="explicitly remove a managed counts selection on service install/repair")
     workbench.add_argument("--managed-service", action="store_true", help=argparse.SUPPRESS)
     workbench.add_argument("--config-home", type=Path, help=argparse.SUPPRESS)
+    workbench.add_argument(
+        "--reader-python",
+        type=Path,
+        help=(
+            "exact Python executable used by the machine-wide Agent Mesh reader; required "
+            "when installing or repairing a service from a source checkout"
+        ),
+    )
+    workbench.add_argument(
+        "--base",
+        help="for link mode, an existing bookmark path or loopback Workbench URL",
+    )
+    workbench.add_argument(
+        "--repo-id",
+        help="for link mode, an exact registered repository ID (defaults to --repo)",
+    )
+    workbench.add_argument("--view", choices=WORKBENCH_VIEWS, default="needs-you")
+    workbench.add_argument("--record-type", choices=tuple(WORKBENCH_RECORD_VIEWS))
+    workbench.add_argument("--record", help="exact record ID for link mode")
+    workbench.add_argument("--detail", choices=WORKBENCH_DETAIL_MODES)
+    workbench.add_argument(
+        "--filter",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="allowlisted filter to retain in a Workbench link; may repeat",
+    )
+    workbench.add_argument(
+        "--sort",
+        action="append",
+        default=[],
+        metavar="TABLE=KEY:DIRECTION",
+        help="allowlisted sort to retain in a Workbench link; may repeat",
+    )
+    workbench.add_argument("--json", action="store_true", help="emit link metadata as JSON")
     workbench.set_defaults(func=cmd_workbench)
+
+    library = sub.add_parser(
+        "library",
+        help="submit non-applying document organization suggestions",
+    )
+    library_sub = library.add_subparsers(dest="library_command", required=True)
+    library_suggest = library_sub.add_parser(
+        "suggest",
+        help="suggest project pins or tags for human review in Workbench",
+    )
+    library_suggest.add_argument("--repo", type=Path, default=Path("."))
+    library_suggest.add_argument("--document", required=True, help="exact local document ID")
+    library_suggest.add_argument(
+        "--project",
+        action="append",
+        default=[],
+        help="registered project ID to suggest as a logical pin; may repeat",
+    )
+    library_suggest.add_argument(
+        "--tag",
+        action="append",
+        default=[],
+        help="private Library tag to suggest; may repeat",
+    )
+    library_suggest.add_argument("--reason", default="", help="bounded review context")
+    library_suggest.add_argument(
+        "--output",
+        choices=("text", "json"),
+        default="text",
+        help="render a human receipt or versioned JSON",
+    )
+    library_suggest.set_defaults(func=cmd_library_suggest)
+    library_evidence = library_sub.add_parser(
+        "attach-evidence", help="attach explicitly selected private evidence to an exact document version",
+    )
+    library_evidence.add_argument("--repo", type=Path, default=Path("."))
+    library_evidence.add_argument("--document", required=True, help="exact indexed Library document ID")
+    library_evidence.add_argument("--document-sha256", required=True,
+                                  help="expected current document content SHA-256")
+    library_evidence.add_argument("--expected-evidence-revision", default="",
+                                  help="current attachment revision for replacement; omit for first attachment")
+    _add_human_action_evidence_arguments(library_evidence, context="private Library document evidence")
+    library_evidence.add_argument("--output", choices=("text", "json"), default="text")
+    library_evidence.set_defaults(func=cmd_library_attach_evidence)
 
     skill = sub.add_parser("skill", help="render or install the agent-mesh skill")
     skill_sub = skill.add_subparsers(dest="skill_command", required=True)
@@ -999,25 +2458,53 @@ def _add_json_payload_arguments(parser: argparse.ArgumentParser) -> None:
 def cmd_init(args: argparse.Namespace) -> int:
     root = Path.cwd()
     agent_dir = root / ".agent-mesh"
-    agent_dir.mkdir(parents=True, exist_ok=True)
     participants = [item.strip() for item in args.participants.split(",") if item.strip()]
+    requested_approvers = (
+        [item.strip() for item in args.human_approvers.split(",") if item.strip()]
+        if args.human_approvers is not None
+        else None
+    )
     default_sender = args.default_sender or (participants[0] if participants else "human")
     config_path = agent_dir / "config.toml"
     if not config_path.exists():
+        if requested_approvers is None:
+            raise ConfigError(
+                "new projects require --human-approvers with at least one configured "
+                "participant; Agent Mesh cannot infer which identities are human"
+            )
+        # Validate the complete new-project config before creating .agent-mesh so a
+        # failed authority selection cannot leave a partial project behind.
+        config_text = default_config_text(
+            participants=participants,
+            human_approvers=requested_approvers,
+            default_sender=default_sender,
+            default_recipient=args.default_recipient
+            or (participants[0] if participants else "codex"),
+            state_sharing=args.state_sharing or STATE_SHARING_LOCAL_ONLY,
+            project_name=root.name,
+            project_timezone=args.timezone or detect_local_timezone(),
+            project_key=args.project_key or project_key_from_name(root.name),
+        )
+        agent_dir.mkdir(parents=True, exist_ok=True)
         config_path.write_text(
-            default_config_text(
-                participants=participants,
-                default_sender=default_sender,
-                default_recipient=args.default_recipient
-                or (participants[0] if participants else "codex"),
-                state_sharing=args.state_sharing or STATE_SHARING_LOCAL_ONLY,
-                project_name=root.name,
-                project_timezone=args.timezone or detect_local_timezone(),
-                project_key=args.project_key or project_key_from_name(root.name),
-            ),
+            config_text,
             encoding="utf-8",
         )
     config = load_config(root)
+    if requested_approvers is not None:
+        configured_approvers = config.decision_approval.human_approvers
+        if configured_approvers is None:
+            raise ConfigError(
+                "--human-approvers does not migrate an existing legacy config; review "
+                "the participants and add [decision_approval].human_approvers to "
+                ".agent-mesh/config.toml deliberately"
+            )
+        if set(requested_approvers) != set(configured_approvers):
+            raise ConfigError(
+                "--human-approvers does not rewrite existing decision authority; edit "
+                "[decision_approval].human_approvers in .agent-mesh/config.toml only "
+                "after deliberate human review"
+            )
     if args.state_sharing is not None and args.state_sharing != config.state_sharing:
         raise ConfigError(
             "--state-sharing does not rewrite an existing config; edit "
@@ -1044,11 +2531,18 @@ def cmd_init(args: argparse.Namespace) -> int:
         print("state sharing: git-shared (canonical config, events, and bodies may be tracked)")
     print(f"project timezone: {config.project_timezone}")
     print(f"project key: {config.project_key}")
+    if config.decision_approval.migrated:
+        print(
+            "decision approval: configured (" + ", ".join(config.decision_approval_identities) + ")"
+        )
+    else:
+        print("decision approval: human review required (legacy participant compatibility)")
     if not args.no_register:
         project = register_project(root)
         print(f"registered Workbench repo {project.id} at {registry_path()}")
+        _print_registration_scope()
     integration = contract_status(root)
-    if not integration["healthy"]:
+    if not integration["adoption_ready"]:
         print(
             "agent integration: incomplete; run `agent-mesh adopt --repo .`, "
             "then `agent-mesh adopt --repo . --check`"
@@ -1116,7 +2610,7 @@ def _package_provenance() -> dict[str, Any]:
     distribution = matching[0] if matching else (distributions[0] if distributions else None)
     if distribution is not None:
         distribution_version = distribution.version
-        distribution_root = Path(distribution.locate_file("")).resolve()
+        distribution_root = Path(str(distribution.locate_file(""))).resolve()
         distribution_location = str(distribution_root)
         install_kind = "installed_distribution"
         try:
@@ -1131,6 +2625,15 @@ def _package_provenance() -> dict[str, Any]:
             install_kind = "editable"
         elif not module_path.is_relative_to(distribution_root):
             install_kind = "editable_or_linked_source"
+    code_fingerprint: str | None
+    code_fingerprint_status = "verified"
+    code_fingerprint_diagnostic: str | None = None
+    try:
+        code_fingerprint = workbench_code_fingerprint(module_path)
+    except WorkbenchCodeError as exc:
+        code_fingerprint = None
+        code_fingerprint_status = "unavailable"
+        code_fingerprint_diagnostic = str(exc)[:300]
     return {
         "name": "my-agent-mesh",
         "version": __version__,
@@ -1141,6 +2644,10 @@ def _package_provenance() -> dict[str, Any]:
         "module_path": str(module_path),
         "distribution_location": distribution_location,
         "python_executable": sys.executable,
+        "projection_version": PROJECTION_VERSION,
+        "code_fingerprint": code_fingerprint,
+        "code_fingerprint_status": code_fingerprint_status,
+        "code_fingerprint_diagnostic": code_fingerprint_diagnostic,
     }
 
 
@@ -1156,6 +2663,15 @@ def _render_doctor_text(report: dict[str, Any]) -> str:
         ),
         f"module: {package['module_path']}",
         f"python: {package['python_executable']}",
+        f"projection: {package['projection_version']}",
+        (
+            "code fingerprint: "
+            + (
+                str(package["code_fingerprint"])
+                if package["code_fingerprint"] is not None
+                else "unavailable"
+            )
+        ),
         (
             "contract targets: "
             + ", ".join(status["selected_targets"])
@@ -1164,9 +2680,10 @@ def _render_doctor_text(report: dict[str, Any]) -> str:
     ]
     if len(package["distribution_versions"]) > 1:
         lines.append(
-            "distribution metadata versions: "
-            + ", ".join(package["distribution_versions"])
+            "distribution metadata versions: " + ", ".join(package["distribution_versions"])
         )
+    if package["code_fingerprint_diagnostic"]:
+        lines.append("code fingerprint diagnostic: " + package["code_fingerprint_diagnostic"])
     for item in status["files"]:
         lines.append(f"  {item['target']}\t{item['status']}\t{item['path']}")
     lines.append(
@@ -1178,21 +2695,37 @@ def _render_doctor_text(report: dict[str, Any]) -> str:
     if health["complete"]:
         migrations = health["migration_required"]
         lines.append(
-            "decision migration: "
-            + ("current" if not migrations else f"required ({len(migrations)})")
+            "canonical decision schema: "
+            + (
+                "current "
+                f"({health.get('authoritative_decisions_checked', 0)} authoritative checked)"
+                if not migrations
+                else f"migration required ({len(migrations)})"
+            )
         )
         for item in migrations:
             lines.append(
-                f"  {item['id']}\t{item['status']}\t{item['tier']}\t"
-                + "; ".join(item["issues"])
+                f"  {item['id']}\t{item['status']}\t{item['tier']}\t" + "; ".join(item["issues"])
             )
             lines.append(f"    repair: {item['remediation']}")
     else:
         lines.append(
-            "decision migration: unavailable ("
+            "canonical decision schema: unavailable ("
             + "; ".join(health.get("diagnostics", []))
             + ")"
         )
+    lines.append(
+        "legacy-source inventory: not evaluated by this command "
+        "(see docs/migration.md for existing decisions and chat history)"
+    )
+    approval = status["decision_approval"]
+    if approval["configured"]:
+        lines.append(
+            "decision approval: configured (" + ", ".join(approval["human_approvers"]) + ")"
+        )
+    else:
+        lines.append("decision approval: human review required (legacy participant compatibility)")
+        lines.append(f"  repair: {approval['remediation']}")
     return "\n".join(lines)
 
 
@@ -1370,6 +2903,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
             + f" (v{status['version']} {status['digest']})"
         )
         _print_decision_migration_status(status)
+        _print_decision_approval_status(status)
         _print_context_delivery_status(status)
         return 0 if status["adoption_ready"] else 1
 
@@ -1412,6 +2946,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         return 1
     print(f"agent contract: healthy (v{status['version']} {status['digest']})")
     _print_decision_migration_status(status)
+    _print_decision_approval_status(status)
     _print_context_delivery_status(status)
     return 0 if status["adoption_ready"] else 1
 
@@ -1421,22 +2956,45 @@ def _print_decision_migration_status(status: dict[str, Any]) -> None:
     if not health.get("complete"):
         diagnostics = health.get("diagnostics", [])
         detail = diagnostics[0] if diagnostics else "canonical decision state unavailable"
-        print(f"decision migration: unavailable ({detail})")
+        print(f"canonical decision schema: unavailable ({detail})")
+        _print_legacy_inventory_scope()
         return
     migrations = health.get("migration_required", [])
     if not migrations:
         print(
-            "decision migration: current "
+            "canonical decision schema: current "
             f"({health.get('authoritative_decisions_checked', 0)} authoritative checked)"
         )
+        _print_legacy_inventory_scope()
         return
-    print(f"decision migration: required ({len(migrations)} authoritative decision(s))")
+    print(
+        "canonical decision schema: migration required "
+        f"({len(migrations)} authoritative decision(s))"
+    )
     for item in migrations:
-        print(
-            f"  {item['id']}\t{item['status']}\t{item['tier']}\t"
-            + "; ".join(item["issues"])
-        )
+        print(f"  {item['id']}\t{item['status']}\t{item['tier']}\t" + "; ".join(item["issues"]))
         print(f"    repair: {item['remediation']}")
+    _print_legacy_inventory_scope()
+
+
+def _print_legacy_inventory_scope() -> None:
+    print(
+        "legacy-source inventory: not evaluated by this command "
+        "(see docs/migration.md for existing decisions and chat history)"
+    )
+
+
+def _print_decision_approval_status(status: dict[str, Any]) -> None:
+    approval = status.get("decision_approval", {})
+    if approval.get("configured"):
+        print(
+            "decision approval: configured (" + ", ".join(approval.get("human_approvers", [])) + ")"
+        )
+        return
+    print("decision approval: human review required (legacy participant compatibility)")
+    remediation = approval.get("remediation")
+    if remediation:
+        print(f"  repair: {remediation}")
 
 
 def _print_context_delivery_status(status: dict[str, Any]) -> None:
@@ -1482,7 +3040,17 @@ def cmd_projects_list(args: argparse.Namespace) -> int:
 def cmd_projects_register(args: argparse.Namespace) -> int:
     project = register_project(args.repo)
     print(f"registered {project.id}\t{project.name}\t{project.root}")
+    _print_registration_scope()
     return 0
+
+
+def _print_registration_scope() -> None:
+    """Keep Workbench enrollment distinct from the rest of repository adoption."""
+
+    print(
+        "registration scope: Workbench enrollment only; managed instructions, "
+        "legacy-source inventory, and human decision acceptance are separate"
+    )
 
 
 def _confirm_destructive_cli_action(
@@ -1637,9 +3205,10 @@ def cmd_promote_response(args: argparse.Namespace) -> int:
 
 def cmd_request(args: argparse.Namespace) -> int:
     config = load_config()
-    body = args.body if args.body is not None else sys.stdin.read()
+    body = _read_required_body(args.body, label="request body")
     sender = _authoring_actor(config, explicit_actor=args.sender)
     _ensure_participant(config, sender, role="sender")
+    decision_refs = _decision_refs_for_authoring(config, list(getattr(args, "decision_ref", [])))
     provenance = _provenance_payload_from_args(args)
     if provenance is None:
         return 2
@@ -1658,7 +3227,7 @@ def cmd_request(args: argparse.Namespace) -> int:
     recipients = list(dict.fromkeys(recipients))
     _ensure_participants(config, recipients, role="recipient")
     request_id = new_public_message_id("REQ", sender)
-    refs = refs_with_workflow_origin(args.ref, args.workflow_origin)
+    refs = refs_with_workflow_origin([*args.ref, *decision_refs], args.workflow_origin)
     payload: dict[str, Any] = {
         "from": sender,
         "to": recipients,
@@ -1676,6 +3245,15 @@ def cmd_request(args: argparse.Namespace) -> int:
     payload.update(provenance)
     if config.routing.preserve_raw_to and raw_to:
         payload["original_to"] = raw_to
+    ruling_scope = _request_ruling_scope_from_args(args)
+    if ruling_scope is not None:
+        payload["ruling_scope"] = ruling_scope
+    operation = _operation_from_args(
+        args,
+        domain="request",
+        action="create",
+        input_value=payload,
+    )
     event = Event(
         event_id=generate_event_id(),
         actor=str(payload["from"]),
@@ -1684,9 +3262,47 @@ def cmd_request(args: argparse.Namespace) -> int:
         thread_id=request_id,
         payload=payload,
     )
-    result = append_event(config.events_path, event, lock_acquired=False)
-    print(result.event.entity_id)
-    return 0
+    lock_handle = acquire(config.agent_dir / ".mail-lock")
+    last_event_seq = None
+    try:
+        record, created, derived_state_available = _canonical_event_after_write(
+            config,
+            event=event,
+            operation=operation,
+            lock_handle=lock_handle,
+        )
+        last_event_seq = record.get("event_seq")
+    finally:
+        lock_handle.release(last_event_seq=last_event_seq)
+    request_id = str(record["entity_id"])
+    return _emit_write_receipt(
+        args,
+        config,
+        record=record,
+        domain="request",
+        action="create",
+        identifier=request_id,
+        created=created,
+        derived_state_available=derived_state_available,
+        text_result=request_id,
+    )
+
+
+def _request_ruling_scope_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+    raw = None
+    ruling_scope_json = getattr(args, "ruling_scope_json", None)
+    ruling_scope_file = getattr(args, "ruling_scope_file", None)
+    if ruling_scope_json:
+        raw = ruling_scope_json
+    elif ruling_scope_file:
+        raw = _read_utf8_file(ruling_scope_file, label="ruling scope")
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"invalid ruling scope JSON: {exc.msg}") from exc
+    return normalize_request_ruling_scope(value)
 
 
 def _add_provenance_arguments(parser: argparse.ArgumentParser) -> None:
@@ -1786,9 +3402,10 @@ def _provenance_payload_from_args(args: argparse.Namespace) -> dict[str, Any] | 
 
 def cmd_reply(args: argparse.Namespace) -> int:
     config = load_config()
-    body = args.details if args.details is not None else sys.stdin.read()
+    body = _read_required_body(args.details, label="response body")
     sender = _authoring_actor(config, explicit_actor=args.sender)
     _ensure_participant(config, sender, role="sender")
+    decision_refs = _decision_refs_for_authoring(config, list(getattr(args, "decision_ref", [])))
     provenance = _provenance_payload_from_args(args)
     if provenance is None:
         return 2
@@ -1797,41 +3414,78 @@ def cmd_reply(args: argparse.Namespace) -> int:
     try:
         parent = _resolve_reply_parent(config, args.parent_id)
         if parent is None:
-            print(f"agent-mesh: parent not found: {args.parent_id}", file=sys.stderr)
-            return 1
+            raise CliWriteError(
+                "NOT_FOUND",
+                f"parent not found: {args.parent_id}",
+                exit_code=WRITE_EXIT_NOT_FOUND,
+            )
+        request_payload = None
         if parent["parent_kind"] == "request":
             request_payload = _ensure_request_event_exists(config, parent["request_id"])
-            _ensure_response_allowed(
-                config, request_id=parent["request_id"], request_payload=request_payload
-            )
         response_id = new_public_message_id("RES", sender)
-        refs = refs_with_workflow_origin(args.ref, args.workflow_origin)
+        refs = refs_with_workflow_origin([*args.ref, *decision_refs], args.workflow_origin)
+        payload = {
+            "from": sender,
+            "request_id": parent["request_id"],
+            "parent_id": parent["parent_id"],
+            "parent_kind": parent["parent_kind"],
+            "summary": args.summary,
+            "body": body,
+            "response_id": response_id,
+            "refs": refs,
+            **provenance,
+        }
+        if args.workflow_origin:
+            payload["workflow_origin"] = args.workflow_origin
+        operation_input = dict(payload)
+        operation_input.pop("response_id", None)
+        operation = _operation_from_args(
+            args,
+            domain="reply",
+            action="create",
+            input_value=operation_input,
+        )
         event = Event(
             event_id=generate_event_id(),
             actor=sender,
             kind="res_posted",
             entity_id=response_id,
             thread_id=parent["thread_id"],
-            payload={
-                "from": sender,
-                "request_id": parent["request_id"],
-                "parent_id": parent["parent_id"],
-                "parent_kind": parent["parent_kind"],
-                "summary": args.summary,
-                "body": body,
-                "response_id": response_id,
-                "refs": refs,
-                **provenance,
-            },
+            payload=payload,
         )
-        if args.workflow_origin:
-            event.payload["workflow_origin"] = args.workflow_origin
-        result = append_event(config.events_path, event, lock_acquired=True)
-        last_event_seq = result.event.event_seq
+        before_append = None
+        if request_payload is not None:
+
+            def validate_response_allowed() -> None:
+                _ensure_response_allowed(
+                    config,
+                    request_id=parent["request_id"],
+                    request_payload=request_payload,
+                )
+
+            before_append = validate_response_allowed
+        record, created, derived_state_available = _canonical_event_after_write(
+            config,
+            event=event,
+            operation=operation,
+            lock_handle=lock_handle,
+            before_append=before_append,
+        )
+        last_event_seq = record.get("event_seq")
     finally:
         lock_handle.release(last_event_seq=last_event_seq)
-    print(response_id)
-    return 0
+    response_id = str(record["entity_id"])
+    return _emit_write_receipt(
+        args,
+        config,
+        record=record,
+        domain="reply",
+        action="create",
+        identifier=response_id,
+        created=created,
+        derived_state_available=derived_state_available,
+        text_result=response_id,
+    )
 
 
 def cmd_resolve(args: argparse.Namespace) -> int:
@@ -1888,8 +3542,23 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_workbench(args: argparse.Namespace) -> int:
+    counts_store_id = getattr(args, "counts_store_id", None)
+    counts_recipient = getattr(args, "counts_recipient", None)
+    disable_counts = getattr(args, "disable_counts", False)
+    selection_supplied = counts_store_id is not None or counts_recipient is not None
+    if selection_supplied and (not counts_store_id or not counts_recipient):
+        raise ConfigError("counts mode requires both --counts-store-id and --counts-recipient")
+    if disable_counts and selection_supplied:
+        raise ConfigError("--disable-counts cannot be combined with counts selectors")
+    if (selection_supplied or disable_counts) and args.workbench_mode is not None:
+        if args.workbench_mode != "service" or args.service_action not in {"install", "repair"}:
+            raise ConfigError("managed counts options are valid only for service install or repair")
+    if disable_counts and args.workbench_mode != "service":
+        raise ConfigError("--disable-counts is valid only for service install or repair")
     if args.workbench_mode == "service":
         return _cmd_workbench_service(args)
+    if args.workbench_mode == "link":
+        return _cmd_workbench_link(args)
     if args.service_action is not None:
         print("agent-mesh: Workbench service action requires 'workbench service'", file=sys.stderr)
         return 2
@@ -1904,14 +3573,218 @@ def cmd_workbench(args: argparse.Namespace) -> int:
         "--port",
         str(args.port if args.port is not None else 8765),
     ]
+    if counts_store_id and counts_recipient is not None:
+        command.extend(("--counts-store-id", counts_store_id, "--counts-recipient", counts_recipient))
     if args.open:
         command.append("--open")
     if args.managed_service:
         command.append("--managed-service")
     if args.config_home is not None:
         command.extend(("--config-home", str(args.config_home)))
+    if args.reader_python is not None:
+        command.extend(("--reader-python", str(args.reader_python)))
     os.execv(sys.executable, command)
     return 2  # pragma: no cover - os.execv replaces the process
+
+
+def _workbench_link_assignments(
+    values: list[str],
+    *,
+    label: str,
+) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw in values:
+        name, separator, value = raw.partition("=")
+        name = name.strip()
+        value = value.strip()
+        if not separator or not name or not value:
+            raise ConfigError(f"Workbench {label} must use NAME=VALUE")
+        if name in parsed:
+            raise ConfigError(f"duplicate Workbench {label}: {name}")
+        parsed[name] = value
+    return parsed
+
+
+def _cmd_workbench_link(args: argparse.Namespace) -> int:
+    if args.service_action is not None:
+        raise ConfigError("Workbench link mode does not accept a service action")
+    if args.reader_python is not None:
+        raise ConfigError("Workbench link mode does not accept --reader-python")
+    from agent_mesh.workbench import managed_workbench_bookmark_path, workbench_bookmark_path
+
+    config = load_config(args.repo)
+    repo_id = (args.repo_id or config.store_id).strip()
+    if repo_id != config.store_id:
+        registered_ids = {
+            project.id
+            for project in list_registered_projects_bounded(
+                max_entries=10_000,
+                deadline=time.monotonic() + 5.0,
+            )
+        }
+        if repo_id not in registered_ids:
+            raise ConfigError(f"Workbench repository is not registered: {repo_id}")
+    if args.base:
+        raw_base = str(args.base).strip()
+        base: str | Path = (
+            raw_base if raw_base.startswith(("file:", "http:")) else Path(raw_base).expanduser()
+        )
+    else:
+        managed = managed_workbench_bookmark_path()
+        project = workbench_bookmark_path(config)
+        base = managed if managed.is_file() else project
+        if not Path(base).is_file():
+            raise ConfigError(
+                "no Workbench bookmark is available; start the project Workbench or install "
+                "the managed service first"
+            )
+    filters = _workbench_link_assignments(args.filter, label="filter")
+    raw_sorts = _workbench_link_assignments(args.sort, label="sort")
+    sorts: dict[str, tuple[str, str]] = {}
+    for table, raw_sort in raw_sorts.items():
+        key, separator, direction = raw_sort.rpartition(":")
+        if not separator:
+            raise ConfigError("Workbench sort must use TABLE=KEY:DIRECTION")
+        sorts[table] = (key, direction)
+    try:
+        url = build_workbench_route_url(
+            base,
+            repo_id=repo_id,
+            view=args.view,
+            record_type=args.record_type or "",
+            record_id=args.record or "",
+            detail_mode=args.detail or "",
+            filters=filters,
+            sorts=sorts,
+        )
+    except WorkbenchRouteError as exc:
+        raise ConfigError(str(exc)) from exc
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "url": url,
+                    "repo_id": repo_id,
+                    "view": args.view,
+                    "record_type": args.record_type or "",
+                    "record_id": args.record or "",
+                    "detail_mode": args.detail or "",
+                    "filters": filters,
+                    "sorts": sorts,
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        print(url)
+    return 0
+
+
+def cmd_library_attach_evidence(args: argparse.Namespace) -> int:
+    """Private author intake, with no canonical event or browse grant creation."""
+    config = load_config(args.repo)
+    handle = selected_agent_instance()
+    if not handle:
+        raise AgentInstanceError("AGENT_INSTANCE_REQUIRED: bind the current public agent handle")
+    instance = resolve_agent_instance_from_records(read_event_records(config.events_path), handle)
+    if instance is None or instance.status != "active":
+        raise AgentInstanceError(f"AGENT_INSTANCE_UNKNOWN: {handle}")
+    def current_projects():
+        snapshot = read_project_registry_snapshot(
+            max_entries=document_library.MAX_ROOTS, deadline=time.monotonic() + 8.0)
+        row = next((row for row in snapshot.entries if row.id == config.store_id), None)
+        if row is None or row.root != config.project_root.resolve():
+            raise document_library.DocumentLibraryError("Library evidence requires the exact registered owning project")
+        current = load_config(row.root)
+        validate_registered_project_storage(current)
+        if current.store_id != row.id or current.project_root.resolve() != row.root:
+            raise document_library.DocumentLibraryError("Library evidence project identity changed")
+        author = resolve_agent_instance_from_records(read_event_records(current.events_path), handle)
+        if author is None or author.status != "active":
+            raise AgentInstanceError(f"AGENT_INSTANCE_UNKNOWN: {handle}")
+        return [RegisteredProject(id=row.id, key=row.key, name=row.name, root=row.root)]
+    projects = current_projects()
+    result = document_library.attach_document_evidence(
+        args.document, project_id=config.store_id,
+        expected_document_sha256=args.document_sha256, projects=projects,
+        updated_by=instance.label, media_paths=args.media,
+        text_diff_path=args.text_diff, artifact_revision=args.artifact_revision,
+        text_diff_asset_paths=args.text_diff_asset, for_agent=True,
+        expected_evidence_revision_sha256=args.expected_evidence_revision,
+        current_projects=current_projects,
+    )
+    if args.output == "json":
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(f"document: {result['document_id']}")
+        print(f"evidence revision: {result['evidence_revision_sha256']}")
+        print("scope: machine-local private; canonical events written: false")
+    return 0
+
+
+def cmd_library_suggest(args: argparse.Namespace) -> int:
+    """Record one private, non-applying organization suggestion for human review."""
+
+    config = load_config(args.repo)
+    handle = selected_agent_instance()
+    if not handle:
+        raise AgentInstanceError(
+            "AGENT_INSTANCE_REQUIRED: bind the current public agent handle before suggesting "
+            "Library organization"
+        )
+    instance = resolve_agent_instance_from_records(read_event_records(config.events_path), handle)
+    if instance is None or instance.status != "active":
+        raise AgentInstanceError(f"AGENT_INSTANCE_UNKNOWN: {handle}")
+    projects = list(
+        list_registered_projects_bounded(
+            max_entries=document_library.MAX_ROOTS,
+            deadline=time.monotonic() + 8.0,
+        )
+    )
+    if not any(project.id == config.store_id for project in projects):
+        projects.append(
+            RegisteredProject(
+                id=config.store_id,
+                key=config.project_key,
+                name=config.project_name or config.project_key,
+                root=config.project_root,
+            )
+        )
+    result = document_library.suggest_document_organization(
+        args.document,
+        suggested_by=instance.label,
+        projects=projects,
+        project_ids=args.project,
+        tags=args.tag,
+        reason=args.reason,
+    )
+    review_argv = [
+        "agent-mesh",
+        "workbench",
+        "link",
+        "--repo",
+        str(config.project_root),
+        "--repo-id",
+        config.store_id,
+        "--view",
+        "library",
+        "--record-type",
+        "document",
+        "--record",
+        args.document,
+    ]
+    receipt = {
+        "schema": "agent-mesh.document-organization-suggestion.v1",
+        **result,
+        "review_argv": review_argv,
+    }
+    if args.output == "json":
+        print(json.dumps(receipt, sort_keys=True))
+    else:
+        print(f"suggestion: {result['suggestion']['suggestion_id']}")
+        print("applied: false")
+        print(f"review: {shlex.join(review_argv)}")
+    return 0
 
 
 def _cmd_workbench_service(args: argparse.Namespace) -> int:
@@ -1926,15 +3799,18 @@ def _cmd_workbench_service(args: argparse.Namespace) -> int:
     from agent_mesh.workbench_service import (
         WorkbenchServiceError,
         install_workbench_service,
+        installed_package_identity,
         managed_workbench_authority,
         make_service_spec,
         relinquish_workbench_service,
         restart_workbench_service,
         start_workbench_service,
         uninstall_workbench_service,
+        validate_workbench_service_selection,
         wait_for_managed_workbench,
         workbench_service_status,
     )
+    from agent_mesh.workbench_freshness import discover_machine_reader_python
 
     action = args.service_action
     if action is None:
@@ -1952,10 +3828,22 @@ def _cmd_workbench_service(args: argparse.Namespace) -> int:
             _validate_workbench_host(args.host)
             config = load_config(args.repo)
             anchor_config = config
+            _package_root, source_checkout = installed_package_identity()
+            reader_python = args.reader_python
+            if source_checkout is not None and reader_python is None:
+                reader_python = discover_machine_reader_python()
+                if reader_python is None:
+                    raise WorkbenchServiceError(
+                        "source-checkout Workbench service install or repair requires "
+                        "--reader-python pointing to the machine-wide compatible reader runtime"
+                    )
             spec = make_service_spec(
                 repo=config.project_root,
                 host=args.host,
                 port=args.port if args.port is not None else 8767,
+                reader_python_executable=reader_python,
+                counts_store_id=("" if getattr(args, "disable_counts", False) else getattr(args, "counts_store_id", None)),
+                counts_recipient=("" if getattr(args, "disable_counts", False) else getattr(args, "counts_recipient", None)),
             )
             authority = managed_workbench_authority(include_health=False)
             reactivating = authority.mode == "relinquished"
@@ -1966,6 +3854,7 @@ def _cmd_workbench_service(args: argparse.Namespace) -> int:
                 )
             if reactivating and not _confirm_workbench_reactivation(action):
                 return 2
+            validate_workbench_service_selection(spec)
             register_project(config.project_root)
             if action == "repair":
                 status = install_workbench_service(spec, repair=True)
@@ -1978,8 +3867,12 @@ def _cmd_workbench_service(args: argparse.Namespace) -> int:
                 status = install_workbench_service(spec)
             bookmark_path = managed_workbench_bookmark_path(spec.config_home)
         elif action == "status":
+            if args.reader_python is not None:
+                raise WorkbenchServiceError("--reader-python is only valid for install or repair")
             status = workbench_service_status()
         elif action == "open":
+            if args.reader_python is not None:
+                raise WorkbenchServiceError("--reader-python is only valid for install or repair")
             status = workbench_service_status()
             if not status.installed:
                 raise WorkbenchServiceError(
@@ -1989,6 +3882,8 @@ def _cmd_workbench_service(args: argparse.Namespace) -> int:
             if status.running is not True:
                 status = start_workbench_service()
         elif action == "start":
+            if args.reader_python is not None:
+                raise WorkbenchServiceError("--reader-python is only valid for install or repair")
             authority = managed_workbench_authority(include_health=False)
             reactivating = authority.mode == "relinquished"
             if reactivating and not _confirm_workbench_reactivation(action):
@@ -1997,12 +3892,18 @@ def _cmd_workbench_service(args: argparse.Namespace) -> int:
                 direct_human_reactivation=reactivating,
             )
         elif action == "restart":
+            if args.reader_python is not None:
+                raise WorkbenchServiceError("--reader-python is only valid for install or repair")
             status = restart_workbench_service()
         elif action == "relinquish":
+            if args.reader_python is not None:
+                raise WorkbenchServiceError("--reader-python is only valid for install or repair")
             if not _confirm_workbench_relinquish(action):
                 return 2
             status = relinquish_workbench_service()
         else:
+            if args.reader_python is not None:
+                raise WorkbenchServiceError("--reader-python is only valid for install or repair")
             if not _confirm_workbench_relinquish(action):
                 return 2
             status = uninstall_workbench_service()
@@ -2219,11 +4120,18 @@ def _print_workbench_service_status(
 
 def cmd_decision_propose(args: argparse.Namespace) -> int:
     config = load_config()
-    if not DECISION_ID_RE.fullmatch(args.human_id):
+    requested_human_id = (args.human_id or "").strip()
+    if requested_human_id and not DECISION_ID_RE.fullmatch(requested_human_id):
         raise ConfigError("decision ID must look like D001, D038-S1, or D076-E")
-    dec_ulid = _new_decision_id()
-    body = _decision_body_from_args(args)
-    verification = normalize_decision_verification(args.verify_command, reject_unsafe=True)
+    if not args.title.strip():
+        raise ConfigError("decision title must not be empty")
+    if args.verification_definitions_file is not None and args.verify_command:
+        raise ConfigError("--verification-definitions-file cannot be combined with --verification")
+    verification = (
+        _decision_verification_from_file(args.verification_definitions_file)
+        if args.verification_definitions_file is not None
+        else normalize_decision_verification(args.verify_command, reject_unsafe=True)
+    )
     try:
         assumptions = normalize_decision_assumptions(args.assumption)
         evidence = parse_decision_evidence_entries(args.evidence)
@@ -2234,6 +4142,7 @@ def cmd_decision_propose(args: argparse.Namespace) -> int:
             },
             participants=config.decision_approval_identities,
         )
+        invariants = _decision_invariants_from_file(args.invariants_file)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
     applicability_scope = applicability_scope_for(args.applicability_scope, args.affects)
@@ -2246,68 +4155,142 @@ def cmd_decision_propose(args: argparse.Namespace) -> int:
     )
     if applicability_issues:
         raise ConfigError("; ".join(applicability_issues))
-    lock_handle = acquire(config.agent_dir / ".mail-lock")
-    last_event_seq = None
-    try:
-        recover(config.events_path, config.agent_dir)
-        rebuild_all(config)
-        conn = connect(config.db_path)
-        try:
-            initialize_schema(conn)
-            validate_decision_proposal_identity(
-                conn,
-                args.human_id,
-                dec_ulid=dec_ulid,
-            )
-        finally:
-            conn.close()
-
-        body_path, body_sha, body_bytes = _write_body(config, body)
-        payload = {
-            "decision_contract_version": 5,
-            "human_id": args.human_id,
-            "aliases": [],
+    custom_body = (
+        _read_utf8_file(args.from_file, label="decision body")
+        if args.from_file is not None
+        else None
+    )
+    actor = _authoring_actor(config)
+    operation = _operation_from_args(
+        args,
+        domain="decision",
+        action="propose",
+        input_value={
+            "actor": actor,
+            "human_id": requested_human_id or None,
             "title": args.title,
             "tier": args.tier,
             "applicability_scope": applicability_scope,
             "context": args.context,
             "decision": args.decision,
-            "rejected_alternatives": [],
-            "consequences": [],
             "affected_code_globs": normalize_decision_strings(args.affects),
             "exemptions": normalize_decision_strings(args.exempt),
             "generated_artifact_paths": normalize_decision_strings(args.generated_artifact_paths),
             "assumptions": assumptions,
+            "invariants": invariants,
             "evidence": evidence,
-            "supersedes": None,
             "owner": args.owner,
             "review_policy": review_policy,
             "required_checks": normalize_decision_strings(args.required_check),
             "verification": verification,
             "tags": normalize_decision_strings(args.tag),
-            "body_sha": body_sha,
-            "body_path": body_path,
-            "body_bytes": body_bytes,
-            "body_format": (
-                DECISION_BODY_FORMAT_CUSTOM
-                if args.from_file is not None
-                else DECISION_BODY_FORMAT_GENERATED_V1
-            ),
-        }
-        event = Event(
-            event_id=generate_event_id(),
-            actor=_authoring_actor(config),
-            kind="decision_proposed",
-            entity_id=dec_ulid,
-            thread_id=dec_ulid,
-            payload=payload,
-        )
-        result = append_event(config.events_path, event, lock_acquired=True)
-        last_event_seq = result.event.event_seq
+            "custom_body": custom_body,
+        },
+    )
+    lock_handle = acquire(config.agent_dir / ".mail-lock")
+    last_event_seq = None
+    try:
+        recover(config.events_path, config.agent_dir)
+        rebuild_all(config)
+        existing = find_write_operation(read_event_records(config.events_path), operation)
+        if existing is not None:
+            record = dict(existing)
+            created = False
+            derived_state_available = True
+        else:
+            try:
+                bound_evidence = bind_decision_file_evidence(config.project_root, evidence)
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+            human_id = requested_human_id or _allocate_decision_human_id(config)
+            dec_ulid = _new_decision_id()
+            body = (
+                custom_body
+                if custom_body is not None
+                else generated_decision_body(
+                    human_id,
+                    title=args.title,
+                    context=args.context,
+                    decision=args.decision,
+                )
+            )
+            conn = connect(config.db_path)
+            try:
+                initialize_schema(conn)
+                validate_decision_proposal_identity(
+                    conn,
+                    human_id,
+                    dec_ulid=dec_ulid,
+                )
+            finally:
+                conn.close()
+
+            body_path, body_sha, body_bytes = _write_body(config, body)
+            payload = {
+                "decision_contract_version": DECISION_CONTRACT_VERSION,
+                "human_id": human_id,
+                "aliases": [],
+                "title": args.title,
+                "tier": args.tier,
+                "applicability_scope": applicability_scope,
+                "context": args.context,
+                "decision": args.decision,
+                "rejected_alternatives": [],
+                "consequences": [],
+                "affected_code_globs": normalize_decision_strings(args.affects),
+                "exemptions": normalize_decision_strings(args.exempt),
+                "generated_artifact_paths": normalize_decision_strings(
+                    args.generated_artifact_paths
+                ),
+                "assumptions": assumptions,
+                "invariants": invariants,
+                "evidence": bound_evidence,
+                "supersedes": None,
+                "owner": args.owner,
+                "review_policy": review_policy,
+                "required_checks": normalize_decision_strings(args.required_check),
+                "verification": verification,
+                "tags": normalize_decision_strings(args.tag),
+                "body_sha": body_sha,
+                "body_path": body_path,
+                "body_bytes": body_bytes,
+                "body_format": (
+                    DECISION_BODY_FORMAT_CUSTOM
+                    if args.from_file is not None
+                    else DECISION_BODY_FORMAT_GENERATED_V1
+                ),
+            }
+            event = Event(
+                event_id=generate_event_id(),
+                actor=actor,
+                kind="decision_proposed",
+                entity_id=dec_ulid,
+                thread_id=dec_ulid,
+                payload=payload,
+            )
+            record, created, derived_state_available = _canonical_event_after_write(
+                config,
+                event=event,
+                operation=operation,
+                lock_handle=lock_handle,
+            )
+        last_event_seq = record.get("event_seq")
     finally:
         lock_handle.release(last_event_seq=last_event_seq)
-    print(f"{args.human_id} {dec_ulid}")
-    return 0
+    payload = record.get("payload", {})
+    human_id = str(payload.get("human_id") or "")
+    dec_ulid = str(record["entity_id"])
+    return _emit_write_receipt(
+        args,
+        config,
+        record=record,
+        domain="decision",
+        action="propose",
+        identifier=human_id,
+        created=created,
+        derived_state_available=derived_state_available,
+        text_result=f"{human_id} {dec_ulid}",
+    )
 
 
 def cmd_decision_amend(args: argparse.Namespace) -> int:
@@ -2321,9 +4304,18 @@ def cmd_decision_amend(args: argparse.Namespace) -> int:
     _reject_conflicting_clear_flag(args, "generated_artifact_paths")
     _reject_conflicting_clear_flag(args, "required_checks", value_name="required_check")
     _reject_conflicting_clear_flag(args, "verification", value_name="verify_command")
+    if args.verification_definitions_file is not None and args.verify_command is not None:
+        raise ConfigError("--verification-definitions-file cannot be combined with --verification")
+    if args.clear_verification and args.verification_definitions_file is not None:
+        raise ConfigError(
+            "--verification-definitions-file cannot be combined with --clear-verification"
+        )
     _reject_conflicting_clear_flag(args, "tags", value_name="tag")
     _reject_conflicting_clear_flag(args, "assumptions", value_name="assumption")
+    if args.clear_invariants and args.invariants_file is not None:
+        raise ConfigError("--clear-invariants cannot be combined with --invariants-file")
     _reject_conflicting_clear_flag(args, "evidence")
+    evidence_replacement_requested = args.evidence is not None or args.clear_evidence
     if args.clear_review_policy and (
         args.required_reviewer is not None or args.approval_quorum is not None
     ):
@@ -2343,6 +4335,10 @@ def cmd_decision_amend(args: argparse.Namespace) -> int:
         recover(config.events_path, config.agent_dir)
         rebuild_all(config)
         current = _decision_metadata_snapshot(config, args.identifier)
+        if current["contract_version"] == 8:
+            raise ConfigError(
+                "DECISION_V8_WRITER_DISABLED: V8 decisions are read-only in this release"
+            )
         human_id = current["human_id"]
         status = current["status"]
         if status in {"superseded", "retired", "rejected"}:
@@ -2376,6 +4372,11 @@ def cmd_decision_amend(args: argparse.Namespace) -> int:
                 args.applicability_scope,
             ]
 
+        requested_verification = (
+            _decision_verification_from_file(args.verification_definitions_file)
+            if args.verification_definitions_file is not None
+            else ([] if args.clear_verification else args.verify_command)
+        )
         collection_requests = (
             (
                 "affected_code_globs",
@@ -2399,7 +4400,7 @@ def cmd_decision_amend(args: argparse.Namespace) -> int:
             ),
             (
                 "verification",
-                [] if args.clear_verification else args.verify_command,
+                requested_verification,
                 lambda values: normalize_decision_verification(values, reject_unsafe=True),
             ),
             (
@@ -2423,6 +4424,18 @@ def cmd_decision_amend(args: argparse.Namespace) -> int:
                 raise ConfigError(str(exc)) from exc
             if normalized_values != current[field_name]:
                 fields_changed[field_name] = [current[field_name], normalized_values]
+
+        requested_invariants = (
+            []
+            if args.clear_invariants
+            else (
+                _decision_invariants_from_file(args.invariants_file)
+                if args.invariants_file is not None
+                else None
+            )
+        )
+        if requested_invariants is not None and requested_invariants != current["invariants"]:
+            fields_changed["invariants"] = [current["invariants"], requested_invariants]
 
         if args.clear_review_policy:
             requested_review_policy: dict[str, Any] | None = {}
@@ -2491,6 +4504,48 @@ def cmd_decision_amend(args: argparse.Namespace) -> int:
             body = current["body"]
 
         body_changed = body != current["body"]
+        evidence_candidate = fields_changed.get("evidence", [None, current["evidence"]])[1]
+        if fields_changed or body_changed or evidence_replacement_requested:
+            try:
+                bound_evidence = bind_decision_file_evidence(
+                    config.project_root,
+                    evidence_candidate,
+                    allow_extensions=True,
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+
+            current_file_references = decision_file_evidence_references(current["evidence"])
+            if bound_evidence != evidence_candidate and not evidence_replacement_requested:
+                unbound_references = []
+                for reference in current_file_references:
+                    try:
+                        normalize_decision_file_evidence_reference(
+                            reference,
+                            require_digest=True,
+                        )
+                    except ValueError:
+                        unbound_references.append(reference)
+                rendered = ", ".join(unbound_references) or "retained file evidence"
+                raise ConfigError(
+                    "decision contract V7 cannot silently bind legacy file evidence; "
+                    "supply the complete replacement with --evidence and name each prior "
+                    f"stored value in --reason: {rendered}"
+                )
+
+            try:
+                validate_decision_file_evidence_revision_reason(
+                    current["evidence"],
+                    bound_evidence,
+                    reason,
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+            if bound_evidence != current["evidence"]:
+                fields_changed["evidence"] = [current["evidence"], bound_evidence]
+            else:
+                fields_changed.pop("evidence", None)
+
         if body_changed:
             body_path, body_sha, body_bytes = _write_body(config, body)
             body_format = (
@@ -2517,7 +4572,7 @@ def cmd_decision_amend(args: argparse.Namespace) -> int:
                 entity_id=current["dec_ulid"],
                 thread_id=current["dec_ulid"],
                 payload={
-                    "decision_contract_version": 5,
+                    "decision_contract_version": DECISION_CONTRACT_VERSION,
                     "decision_id": current["dec_ulid"],
                     "reason": reason,
                     "change_kind": (
@@ -2602,6 +4657,8 @@ def cmd_decision_accept(args: argparse.Namespace) -> int:
         print(f"Assumption {assumption['id']}: {assumption['text']}")
         for reference in assumption.get("references", []):
             print(f"Assumption {assumption['id']} reference: {reference}")
+    for invariant in preview["invariants"]:
+        print(f"Invariant {invariant['invariant_id']}: {invariant['rule']}")
     for kind, references in preview["evidence"].items():
         for reference in references:
             print(f"Evidence {kind}: {reference}")
@@ -2642,7 +4699,9 @@ def cmd_decision_accept(args: argparse.Namespace) -> int:
             entity_id=current["dec_ulid"],
             thread_id=current["dec_ulid"],
             payload={
-                "decision_contract_version": 5,
+                "decision_contract_version": max(
+                    DECISION_CONTRACT_VERSION, int(current["contract_version"] or 0)
+                ),
                 "decision_id": current["dec_ulid"],
                 "accepted_by": approver,
                 "notes": notes,
@@ -2661,6 +4720,84 @@ def cmd_decision_accept(args: argparse.Namespace) -> int:
     finally:
         lock_handle.release(last_event_seq=last_event_seq)
     print(f"accepted {preview['human_id']}")
+    return 0
+
+
+def cmd_decision_activate_invariants(args: argparse.Namespace) -> int:
+    """Record the one-time prospective invariant contract activation."""
+
+    config = load_config()
+    actor = args.by.strip()
+    _ensure_participant(config, actor, role="activating human")
+    if actor not in config.decision_approval_identities:
+        raise ConfigError(
+            f"DECISION_APPROVER_UNAUTHORIZED: {actor!r} is not in the configured "
+            "direct-human approval authority"
+        )
+    if not sys.stdin.isatty():
+        raise ConfigError("invariant activation requires direct human action in a terminal")
+    check_sha = invariant_contract_self_check()
+    rebuild_all(config)
+    conn = connect(config.db_path)
+    try:
+        initialize_schema(conn)
+        active = invariant_contract_activation(conn)
+    finally:
+        conn.close()
+    if active is not None:
+        print(f"decision invariant V1 already active at event {active.get('event_seq', 'unknown')}")
+        return 0
+    confirmation = "ACTIVATE DECISION INVARIANTS V1"
+    print(f"Installed package: {__version__}")
+    print(f"Contract self-check SHA-256: {check_sha}")
+    print(
+        "After activation, future production_invariant and compliance_security approvals "
+        "must include at least one valid structured invariant. Existing approved decisions "
+        "remain valid until revised."
+    )
+    if (
+        input(f"Type {confirmation} to activate this prospective contract: ").strip()
+        != confirmation
+    ):
+        print("decision invariant activation cancelled", file=sys.stderr)
+        return 1
+    lock_handle = acquire(config.agent_dir / ".mail-lock")
+    last_event_seq = None
+    try:
+        recover(config.events_path, config.agent_dir)
+        rebuild_all(config)
+        conn = connect(config.db_path)
+        try:
+            initialize_schema(conn)
+            if invariant_contract_activation(conn) is not None:
+                print("decision invariant V1 was activated concurrently")
+                return 0
+        finally:
+            conn.close()
+        activated_utc = utc_now()
+        event = Event(
+            event_id=generate_event_id(),
+            occurred_utc=activated_utc,
+            actor=actor,
+            kind=DECISION_INVARIANT_ACTIVATION_EVENT,
+            entity_id=DECISION_INVARIANT_SCHEMA,
+            thread_id=DECISION_INVARIANT_SCHEMA,
+            payload={
+                "schema": DECISION_INVARIANT_SCHEMA,
+                "package_version": __version__,
+                "contract_check_sha256": check_sha,
+                "activated_by": actor,
+                "activation_source": "interactive_cli",
+                "activated_utc": activated_utc,
+            },
+        )
+        result = append_event(config.events_path, event, lock_acquired=True)
+        last_event_seq = result.event.event_seq
+        rebuild_all(config)
+        render_all(config)
+    finally:
+        lock_handle.release(last_event_seq=last_event_seq)
+    print(f"activated decision invariant V1 at event {last_event_seq}")
     return 0
 
 
@@ -2723,6 +4860,1089 @@ def cmd_decision_retire(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_ruling_write_receipt(
+    args: argparse.Namespace,
+    config: AgentMeshConfig,
+    *,
+    action: str,
+    result: Any,
+    text_result: str,
+) -> int:
+    if not _machine_write_output(args):
+        print(text_result)
+        if not result.derived_state_available:
+            print(
+                "agent-mesh: WRITE_COMMITTED_DERIVED_STATE_UNAVAILABLE: "
+                f"canonical event {result.event_id} committed; repair or rebuild "
+                "the derived state before retrying with changed input",
+                file=sys.stderr,
+            )
+        return 0 if result.derived_state_available else WRITE_EXIT_COMMITTED_DERIVATION_UNAVAILABLE
+    outcome = (
+        "committed" if result.derived_state_available else "committed_derived_state_unavailable"
+    )
+    print(
+        json.dumps(
+            {
+                "schema": WRITE_RECEIPT_SCHEMA,
+                "ok": result.derived_state_available,
+                "outcome": outcome,
+                "committed": True,
+                "derived_state": ("available" if result.derived_state_available else "unavailable"),
+                "domain": "agent_ruling",
+                "action": action,
+                "id": result.ruling_id,
+                "revision_sha256": result.revision_sha256,
+                "event_id": result.event_id,
+                "event_seq": result.event_seq,
+                "created": result.created,
+                "operation_key": args.operation_key,
+                "project": {
+                    "key": str(config.project_key),
+                    "store_id": str(config.store_id),
+                },
+                "next": _write_receipt_next(
+                    domain="agent_ruling",
+                    identifier=result.ruling_id,
+                    store_id=str(config.store_id),
+                    operation_key=args.operation_key,
+                    derived_state_available=result.derived_state_available,
+                ),
+            },
+            sort_keys=True,
+        )
+    )
+    return 0 if result.derived_state_available else WRITE_EXIT_COMMITTED_DERIVATION_UNAVAILABLE
+
+
+def _ruling_content_payload(args: argparse.Namespace) -> dict[str, Any]:
+    content = _read_optional_json_payload(args)
+    if not content:
+        raise ConfigError("ruling record or revision requires --json or --file")
+    reserved = {
+        "schema",
+        "authority_basis",
+        "work_ref",
+        "operation_key",
+        "revision_sha256",
+        "expected_revision_sha256",
+        "revision_reason",
+    }
+    overlap = sorted(reserved.intersection(content))
+    if overlap:
+        raise ConfigError(
+            "ruling content JSON must not set CLI-bound fields: " + ", ".join(overlap)
+        )
+    authority_revision = args.authority_revision.strip()
+    request_id = args.request_id.strip()
+    return {
+        **content,
+        "schema": AGENT_RULING_SCHEMA,
+        "authority_basis": [
+            {
+                "kind": "open_request_ruling_scope_v1",
+                "request_id": request_id,
+                "authority_revision_sha256": authority_revision,
+            }
+        ],
+        "work_ref": {
+            "kind": "canonical_reference",
+            "domain": "request",
+            "public_id": request_id,
+            "revision_sha256": authority_revision,
+        },
+        "operation_key": args.operation_key.strip(),
+    }
+
+
+def cmd_ruling_record(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="ruling author")
+    result = append_agent_ruling_event(
+        config,
+        kind="agent_ruling_recorded",
+        actor=actor,
+        payload=_ruling_content_payload(args),
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    return _emit_ruling_write_receipt(
+        args,
+        config,
+        action="record",
+        result=result,
+        text_result=f"{result.ruling_id}\t{result.revision_sha256}{suffix}",
+    )
+
+
+def cmd_ruling_revise(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="ruling author")
+    payload = _ruling_content_payload(args)
+    payload["expected_revision_sha256"] = args.expected_revision.strip()
+    payload["revision_reason"] = args.reason.strip()
+    result = append_agent_ruling_event(
+        config,
+        kind="agent_ruling_revised",
+        actor=actor,
+        payload=payload,
+        ruling_id=args.ruling_id.strip(),
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    return _emit_ruling_write_receipt(
+        args,
+        config,
+        action="revise",
+        result=result,
+        text_result=f"{result.ruling_id}\t{result.revision_sha256}{suffix}",
+    )
+
+
+def cmd_ruling_withdraw(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="ruling author")
+    result = append_agent_ruling_event(
+        config,
+        kind="agent_ruling_withdrawn",
+        actor=actor,
+        ruling_id=args.ruling_id.strip(),
+        payload={
+            "schema": AGENT_RULING_SCHEMA,
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "reason": args.reason.strip(),
+            "operation_key": args.operation_key.strip(),
+        },
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"withdrawn {result.ruling_id}{suffix}")
+    return 0
+
+
+def cmd_ruling_acknowledge(args: argparse.Namespace) -> int:
+    return _cmd_ruling_human_response(args, kind="agent_ruling_acknowledged")
+
+
+def cmd_ruling_challenge(args: argparse.Namespace) -> int:
+    return _cmd_ruling_human_response(args, kind="agent_ruling_challenged")
+
+
+def _cmd_ruling_human_response(args: argparse.Namespace, *, kind: str) -> int:
+    config = load_config()
+    actor = args.by.strip()
+    _ensure_participant(config, actor, role="responding human")
+    if actor not in config.decision_approval_identities:
+        raise ConfigError(
+            f"AGENT_RULING_HUMAN_AUTHORITY_INVALID: {actor!r} is not in the "
+            "configured direct-human authority"
+        )
+    if not sys.stdin.isatty():
+        raise ConfigError(
+            "ruling acknowledgment and challenge require direct human action in an "
+            "interactive terminal; use the Workbench human controls instead"
+        )
+    action = "ACKNOWLEDGE" if kind == "agent_ruling_acknowledged" else "CHALLENGE"
+    confirmation = f"{action} {args.ruling_id.strip()}"
+    print(f"Ruling: {args.ruling_id.strip()}")
+    print(f"Exact revision: {args.expected_revision.strip()}")
+    print(f"Reason: {args.reason.strip()}")
+    if input(f"Type {confirmation} to record this human response: ").strip() != confirmation:
+        print("ruling response cancelled", file=sys.stderr)
+        return 1
+    result = append_agent_ruling_event(
+        config,
+        kind=kind,
+        actor=actor,
+        ruling_id=args.ruling_id.strip(),
+        payload={
+            "schema": AGENT_RULING_SCHEMA,
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "reason": args.reason.strip(),
+            "operation_key": args.operation_key.strip(),
+            "human_authority_mode": config.decision_approval_authority_mode,
+            "human_authority_revision": config.decision_approval_authority_revision,
+            "human_source": "interactive_cli",
+        },
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    past_tense = "acknowledged" if action == "ACKNOWLEDGE" else "challenged"
+    print(f"{past_tense} {result.ruling_id}{suffix}")
+    return 0
+
+
+def _add_human_action_evidence_arguments(
+    parser: argparse.ArgumentParser, *, context: str = "private ask evidence",
+) -> None:
+    parser.add_argument("--media", action="append", default=[], metavar="PATH",
+                        help=f"explicitly select a PNG, JPEG, or MOV for {context}")
+    parser.add_argument("--text-diff", metavar="PATH",
+                        help="explicitly select a repository-relative text_diff.v1 manifest")
+    parser.add_argument("--artifact-revision",
+                        help="producer artifact revision bound to --text-diff")
+    parser.add_argument("--text-diff-asset", action="append", default=[], metavar="PATH",
+                        help="explicitly grant one repository-relative text-diff asset (repeatable)")
+
+
+def _human_action_content_payload(args: argparse.Namespace) -> dict[str, Any]:
+    content = _read_optional_json_payload(args)
+    if not content:
+        raise ConfigError("human action creation or revision requires --json or --file")
+    reserved = {
+        "schema",
+        "configuration_revision_sha256",
+        "operation_key",
+        "revision_sha256",
+        "expected_revision_sha256",
+        "revision_reason",
+        "human_authority_mode",
+        "human_authority_revision",
+        "human_source",
+        "mcp_operation",
+        "mcp_request",
+    }
+    overlap = sorted(reserved.intersection(content))
+    if overlap:
+        raise ConfigError(
+            "human action content JSON must not set CLI-bound fields: " + ", ".join(overlap)
+        )
+    media_paths = getattr(args, "media", [])
+    manifest_path = getattr(args, "text_diff", None)
+    asset_paths = getattr(args, "text_diff_asset", [])
+    artifact_revision = getattr(args, "artifact_revision", None)
+    schema = getattr(args, "action_schema", HUMAN_ACTION_SCHEMA)
+    evidence_keys = {"media_refs", "text_diff_ref", "text_diff_assets"}
+    if media_paths or manifest_path or asset_paths or artifact_revision or evidence_keys.intersection(content):
+        if schema != HUMAN_ACTION_SCHEMA_V3:
+            raise ConfigError("HUMAN_ACTION_EVIDENCE_INVALID: evidence requires action schema v3")
+    if schema == HUMAN_ACTION_SCHEMA_V3:
+        # Admission precedes even private blob intake. Existing v2 qualification
+        # and a hand-written content JSON cannot enable evidence-bearing writes.
+        from agent_mesh.core.human_actions import require_human_action_evidence_write_readiness
+        require_human_action_evidence_write_readiness()
+    if (asset_paths or artifact_revision) and not manifest_path:
+        raise ConfigError("HUMAN_ACTION_EVIDENCE_INVALID: --text-diff is required")
+    if manifest_path and not artifact_revision:
+        raise ConfigError("HUMAN_ACTION_EVIDENCE_INVALID: --artifact-revision is required")
+    if (media_paths or manifest_path) and evidence_keys.intersection(content):
+        raise ConfigError(
+            "HUMAN_ACTION_EVIDENCE_INVALID: explicit intake cannot mix client-supplied evidence references"
+        )
+    if media_paths or manifest_path:
+        from agent_mesh.core.human_action_evidence import import_media, import_text_diff
+        config = load_config()
+        try:
+            if media_paths:
+                content["media_refs"] = [
+                    import_media(config.project_root, path, label=Path(path).name)
+                    for path in media_paths
+                ]
+            if manifest_path:
+                reference, inventory = import_text_diff(
+                    config.project_root, manifest_path, artifact_revision=artifact_revision,
+                    asset_paths=asset_paths,
+                )
+                content["text_diff_ref"] = reference
+                content["text_diff_assets"] = inventory
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"HUMAN_ACTION_EVIDENCE_INVALID: {exc}") from exc
+    return {
+        **content,
+        "schema": schema,
+        "configuration_revision_sha256": args.configuration_revision.strip(),
+        "operation_key": args.operation_key.strip(),
+    }
+
+
+def _human_action_human_authority(
+    config: AgentMeshConfig,
+    actor: str,
+    *,
+    action: str,
+    detail: str,
+    configuration_revision: str | None = None,
+    existing_exact_retry: bool = False,
+) -> dict[str, str]:
+    _ensure_participant(config, actor, role="responding human")
+    if configuration_revision is None:
+        if actor not in config.decision_approval_identities:
+            raise ConfigError(
+                f"HUMAN_ACTION_HUMAN_AUTHORITY_INVALID: {actor!r} is not in the "
+                "configured direct-human authority"
+            )
+        authority_mode = config.decision_approval_authority_mode
+        authority_revision = config.decision_approval_authority_revision
+    else:
+        rebuild_all(config)
+        conn = connect(config.db_path)
+        try:
+            initialize_schema(conn)
+            row = conn.execute(
+                "SELECT revision_sha256, enabled, recipients_json "
+                "FROM human_action_configuration WHERE singleton_id=1"
+            ).fetchone()
+        finally:
+            conn.close()
+        recipients = set(json_loads(row["recipients_json"], [])) if row is not None else set()
+        actual_revision = str(row["revision_sha256"]) if row is not None else ""
+        if (
+            row is None
+            or not bool(row["enabled"])
+            or actor not in recipients
+            or configuration_revision.strip() != actual_revision
+        ):
+            raise ConfigError(
+                f"HUMAN_ACTION_HUMAN_AUTHORITY_INVALID: {actor!r} is not a current "
+                "configured human-action recipient or the configuration revision is stale"
+            )
+        authority_mode = "human_action_recipients"
+        authority_revision = actual_revision
+    if not sys.stdin.isatty():
+        raise ConfigError(
+            f"human action {action} requires direct human action in an interactive "
+            "terminal; use the Workbench human controls instead"
+        )
+    if not existing_exact_retry:
+        print(detail)
+        confirmation = f"{action.upper()} HUMAN ACTION"
+        if input(f"Type {confirmation} to continue: ").strip() != confirmation:
+            raise ConfigError(f"human action {action} cancelled")
+    return {
+        "human_authority_mode": authority_mode,
+        "human_authority_revision": authority_revision,
+        "human_source": "interactive_cli",
+    }
+
+
+def _human_action_writer_cli_guard(args: argparse.Namespace) -> None:
+    if getattr(args, "instance", None) or selected_agent_instance():
+        raise ConfigError("HUMAN_ACTION_WRITER_HUMAN_ONLY: agent instance binding is not permitted")
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ConfigError("HUMAN_ACTION_WRITER_HUMAN_ONLY: interactive terminal required")
+
+
+def _existing_writer_operation_preview(config: AgentMeshConfig, operation_key: str) -> str | None:
+    """Find only an already committed preview; core verifies the whole retry."""
+    from agent_mesh.store.read_model import open_read_model
+
+    with open_read_model(config) as snapshot:
+        row = snapshot.conn.execute(
+            "SELECT payload_json FROM human_action_writer_capability_events WHERE operation_key=?",
+            (operation_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(json.loads(str(row["payload_json"]))["preview_revision_sha256"])
+
+
+def cmd_human_action_writer_enable(args: argparse.Namespace) -> int:
+    from agent_mesh.core.human_action_writer import append_human_action_writer_change
+    from agent_mesh.core.human_action_writer_probe import (
+        HumanActionWriterProbeProducer, read_scope_manifest_file,
+    )
+
+    _human_action_writer_cli_guard(args)
+    config = load_config()
+    committed_preview = _existing_writer_operation_preview(config, args.operation_key)
+    scope = (read_scope_manifest_file(args.scope_file)
+             if committed_preview is None and args.scope_file is not None else None)
+    result = append_human_action_writer_change(
+        config, actor=args.by.strip(), state="enabled", reason=args.reason,
+        preview_revision_sha256=args.preview_revision,
+        operation_key=args.operation_key,
+        producer=HumanActionWriterProbeProducer(
+            governing_repo=args.governing_repo, fixture_file=args.fixture_file,
+            experience_session=args.experience_session,
+            experience_reviewer=args.by.strip(),
+        ),
+        scope_manifest=scope,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_human_action_writer_disable(args: argparse.Namespace) -> int:
+    from agent_mesh.core.human_action_writer import (
+        append_human_action_writer_change,
+        prepare_human_action_writer_change,
+    )
+
+    _human_action_writer_cli_guard(args)
+    config = load_config()
+    committed_preview = _existing_writer_operation_preview(config, args.operation_key)
+    if committed_preview is not None:
+        result = append_human_action_writer_change(
+            config, actor=args.by.strip(), state="disabled", reason=args.reason,
+            preview_revision_sha256=committed_preview,
+            expected_capability_revision_sha256=args.expected_capability_revision,
+            operation_key=args.operation_key,
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    preview = prepare_human_action_writer_change(
+        config, actor=args.by.strip(), state="disabled", reason=args.reason,
+    )
+    if preview.get("expected_capability_revision_sha256") != args.expected_capability_revision:
+        raise ConfigError("HUMAN_ACTION_WRITER_PREVIEW_STALE: capability revision changed")
+    result = append_human_action_writer_change(
+        config, actor=args.by.strip(), state="disabled", reason=args.reason,
+        preview_revision_sha256=preview["preview_revision_sha256"],
+        expected_capability_revision_sha256=args.expected_capability_revision,
+        operation_key=args.operation_key,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_human_action_writer_experience_serve(args: argparse.Namespace) -> int:
+    """Human-only, separately authorized disposable host; never starts Safari."""
+
+    import os
+    import secrets
+    from http.server import ThreadingHTTPServer
+    from urllib.parse import urlparse
+
+    from agent_mesh.core.human_action_writer import _fixture_golden, _fixture_path_without_symlinks
+    from agent_mesh.core.human_action_writer_probe import (
+        EXPERIENCE_SESSION_SCHEMA, default_writer_probe_producer,
+        read_scope_manifest_file,
+    )
+    from agent_mesh.workbench import (
+        WorkbenchContext, disposable_writer_experience_handler,
+        workbench_launch_url,
+    )
+
+    _human_action_writer_cli_guard(args)
+    if (not 1024 <= args.port <= 65535
+            or not 1 <= args.safari_window <= 16 or not 1 <= args.safari_tab <= 32):
+        raise ConfigError("Disposable experience port/window/tab is invalid or unavailable")
+    config = load_config(args.session_root)
+    golden = _fixture_golden(args.golden_fixture_root)
+    actor = args.by.strip()
+    if actor not in config.decision_approval_identities or actor != golden["answer"]["actor"]:
+        raise ConfigError("HUMAN_ACTION_FIXTURE_HUMAN_REQUIRED: exact fixture recipient is required")
+    scope = read_scope_manifest_file(args.scope_file)
+    root = config.project_root.resolve(strict=True)
+    selector_path = root / ".agent-mesh" / "writer-experience-selector.json"
+    bookmark_path = root / ".agent-mesh" / "writer-experience-bookmark.html"
+    if any(path.exists() or path.is_symlink() for path in (selector_path, bookmark_path)):
+        raise ConfigError("Disposable experience private artifact already exists")
+    installed = default_writer_probe_producer().writer_identity(config)
+    if installed is None:
+        raise ConfigError("Disposable experience installed renderer identity is unavailable")
+    print("Disposable fixture expected choices (select manually; nothing is preselected):")
+    for choice in golden["answer"]["payload"]["selected_answers"]:
+        print(f"  {choice['question_id']}: {choice['selected_choice_id']} — "
+              f"{choice['selected_option']['label']}")
+    phrase = f"SERVE DISPOSABLE {config.store_id} {args.port}"
+    if input(f"Type {phrase} to serve only this scratch fixture: ").strip() != phrase:
+        raise ConfigError("Disposable experience serve was not confirmed")
+    url = f"http://127.0.0.1:{args.port}"
+    if urlparse(url).hostname != "127.0.0.1":
+        raise ConfigError("Disposable experience host must be loopback")
+    context = WorkbenchContext(
+        server_url=url, start_command="disposable writer experience fixture",
+        bookmark_path=bookmark_path, default_repo_id=config.store_id,
+        access_token=secrets.token_urlsafe(32), managed_service=False,
+        code_fingerprint=installed["writer_implementation_sha256"],
+    )
+    with disposable_writer_experience_handler(
+        root, golden_fixture_root=args.golden_fixture_root, scope_manifest=scope,
+        context=context,
+    ) as handler:
+        nonce = handler.disposable_experience_session_nonce
+        selector = {
+            "schema": EXPERIENCE_SESSION_SCHEMA, "browser": "Safari",
+            "window": args.safari_window, "tab": args.safari_tab,
+            "fixture_root": str(root), "harness_session_nonce": nonce,
+        }
+        bookmark_html = (
+            "<!doctype html><html><head><meta charset=\"utf-8\">"
+            "<meta name=\"referrer\" content=\"no-referrer\">"
+            "<title>Disposable Agent Mesh fixture</title></head><body>"
+            "<p>Opening the disposable fixture Workbench…</p><script>"
+            f"window.location.replace({json.dumps(workbench_launch_url(context))})"
+            "</script></body></html>"
+        )
+        directory = _fixture_path_without_symlinks(config.agent_dir)
+        directory_fd = os.open(
+            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        )
+        created: dict[str, tuple[int, int]] = {}
+        try:
+            def create_private(name: str, payload: bytes) -> None:
+                descriptor = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    0o600, dir_fd=directory_fd,
+                )
+                stat_result = os.fstat(descriptor)
+                created[name] = (stat_result.st_dev, stat_result.st_ino)
+                with os.fdopen(descriptor, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+
+            create_private(selector_path.name, (json.dumps(selector, sort_keys=True) + "\n").encode())
+            create_private(bookmark_path.name, bookmark_html.encode())
+            if not os.path.samestat(os.fstat(directory_fd), os.stat(directory, follow_symlinks=False)):
+                raise ConfigError("Disposable experience directory changed")
+            server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+            try:
+                print(json.dumps({"url": url, "selector_file": str(selector_path),
+                                  "private_bookmark_file": str(bookmark_path),
+                                  "provenance": "disposable_harness",
+                                  "session_nonce": nonce}, sort_keys=True))
+                server.serve_forever()
+            finally:
+                server.server_close()
+        finally:
+            artifact_changed = False
+            try:
+                for name, identity in reversed(list(created.items())):
+                    try:
+                        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if (current.st_dev, current.st_ino) != identity:
+                        artifact_changed = True
+                        continue
+                    os.unlink(name, dir_fd=directory_fd)
+            finally:
+                os.close(directory_fd)
+            if artifact_changed:
+                raise ConfigError("Disposable experience private artifact changed")
+    return 0
+
+
+def cmd_human_action_configure(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = args.by.strip()
+    content = _read_optional_json_payload(args)
+    if not content:
+        raise ConfigError("human action configuration requires --json or --file")
+    reserved = {
+        "schema",
+        "expected_revision_sha256",
+        "operation_key",
+        "revision_sha256",
+        "human_authority_mode",
+        "human_authority_revision",
+        "human_source",
+    }
+    overlap = sorted(reserved.intersection(content))
+    if overlap:
+        raise ConfigError(
+            "human action configuration JSON must not set CLI-bound fields: " + ", ".join(overlap)
+        )
+    authority = _human_action_human_authority(
+        config,
+        actor,
+        action="configure",
+        detail=(
+            "Human-action configuration will replace the complete effective mapping.\n"
+            f"Expected current revision: {args.expected_revision.strip()}"
+        ),
+    )
+    result = append_human_action_event(
+        config,
+        kind="human_action_configuration_revised",
+        actor=actor,
+        payload={
+            **content,
+            "schema": HUMAN_ACTION_CONFIG_SCHEMA,
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "operation_key": args.operation_key.strip(),
+            **authority,
+        },
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"human-action configuration\t{result.revision_sha256}{suffix}")
+    return 0
+
+
+def _cmd_human_action_maintenance(args: argparse.Namespace, *, kind: str) -> int:
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="human-action maintenance actor")
+    payload: dict[str, Any] = {
+        "schema": HUMAN_ACTION_MAINTENANCE_SCHEMA,
+        "mail_schema_version": 9,
+        "operation_key": args.operation_key.strip(),
+        "expected_store_id": args.expected_store.strip(),
+        "expected_revision_sha256": args.expected_revision.strip(),
+        "expected_curation_revision_sha256": args.expected_curation_revision.strip(),
+        "configuration_revision_sha256": args.configuration_revision.strip(),
+        "reason": args.reason,
+    }
+    if kind == "human_action_maintain_revised":
+        changes = _read_optional_json_payload(args)
+        if not changes:
+            raise ConfigError("maintain-revise requires a non-empty changes JSON object")
+        payload["changes"] = changes
+    result = append_human_action_event(
+        config, kind=kind, actor=actor, action_id=args.action_id.strip(), payload=payload,
+    )
+    if not result.derived_available:
+        print(
+            f"{result.action_id}\tCOMMITTED_DERIVED_UNAVAILABLE"
+            f"\tevent={result.event_id}\tseq={result.event_seq}"
+            "\tUse the same operation key to recover; do not issue a new key."
+        )
+        return 0
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"{result.action_id}\t{result.revision_sha256}{suffix}")
+    return 0
+
+
+def cmd_human_action_maintain_revise(args: argparse.Namespace) -> int:
+    return _cmd_human_action_maintenance(args, kind="human_action_maintain_revised")
+
+
+def cmd_human_action_maintain_withdraw(args: argparse.Namespace) -> int:
+    return _cmd_human_action_maintenance(args, kind="human_action_maintain_withdrawn")
+
+
+def cmd_human_action_create(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="human-action author")
+    payload = _human_action_content_payload(args)
+    from agent_mesh.core.human_actions import _EVIDENCE_INTAKE_AUTHORITY
+    result = append_human_action_event(
+        config,
+        kind="human_action_created",
+        actor=actor,
+        payload=payload,
+        _evidence_intake_authority=(
+            _EVIDENCE_INTAKE_AUTHORITY if getattr(args, "media", []) or getattr(args, "text_diff", None) else None
+        ),
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"{result.action_id}\t{result.revision_sha256}{suffix}")
+    return 0
+
+
+def cmd_human_action_revise(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="human-action author")
+    payload = _human_action_content_payload(args)
+    payload.update(
+        {
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "revision_reason": args.reason.strip(),
+        }
+    )
+    from agent_mesh.core.human_actions import _EVIDENCE_INTAKE_AUTHORITY
+    result = append_human_action_event(
+        config,
+        kind="human_action_revised",
+        actor=actor,
+        action_id=args.action_id.strip(),
+        payload=payload,
+        _evidence_intake_authority=(
+            _EVIDENCE_INTAKE_AUTHORITY if getattr(args, "media", []) or getattr(args, "text_diff", None) else None
+        ),
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"{result.action_id}\t{result.revision_sha256}{suffix}")
+    return 0
+
+
+def _grouped_answer_ids(raw: str, questions: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Accept one ID-only answer for each current question, in canonical order."""
+
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+
+    try:
+        answers = json.loads(raw, object_pairs_hook=unique_pairs)
+    except (TypeError, ValueError):
+        raise ConfigError("HUMAN_ACTION_RESPONSE_INVALID: --answers-json must be valid ID-only JSON") from None
+    if (type(answers) is not list or len(answers) != len(questions)
+            or not 2 <= len(answers) <= 6):
+        raise ConfigError("HUMAN_ACTION_RESPONSE_INVALID: answer every current question exactly once")
+    selected: list[dict[str, str]] = []
+    for answer, question in zip(answers, questions):
+        if (type(answer) is not dict
+                or set(answer) != {"question_id", "selected_choice_id"}
+                or type(answer["question_id"]) is not str
+                or type(answer["selected_choice_id"]) is not str
+                or answer["question_id"] != question["id"]
+                or answer["selected_choice_id"] not in {
+                    option["id"] for option in question["options"]
+                }):
+            raise ConfigError("HUMAN_ACTION_RESPONSE_INVALID: answers must match ordered current question and option IDs")
+        selected.append(answer)
+    return selected
+
+
+def _retry_committed_grouped_response(
+    config: AgentMeshConfig, args: argparse.Namespace, actor: str,
+) -> bool:
+    """Reconcile only a prior exact operation, never admit a new response."""
+    from agent_mesh.store.read_model import open_read_model
+
+    with open_read_model(config) as snapshot:
+        prior = snapshot.conn.execute(
+            "SELECT event_kind FROM human_action_events WHERE operation_key=?",
+            (args.operation_key.strip(),),
+        ).fetchone()
+        if prior is None:
+            return False
+        row = snapshot.conn.execute(
+            "SELECT questions_json FROM human_actions WHERE action_id=?",
+            (args.action_id.strip(),),
+        ).fetchone()
+    if getattr(args, "instance", None) or selected_agent_instance():
+        raise ConfigError("HUMAN_ACTION_HUMAN_AUTHORITY_INVALID: agent instance binding is not permitted")
+    if row is None:
+        raise ConfigError("HUMAN_ACTION_OPERATION_CONFLICT: exact action unavailable")
+    questions = json_loads(row["questions_json"], [])
+    selected_answers = _grouped_answer_ids(args.answers_json, questions)
+    authority = _human_action_human_authority(
+        config, actor, action="respond", detail="",
+        configuration_revision=args.configuration_revision,
+        existing_exact_retry=True,
+    )
+    result = append_human_action_event(
+        config, kind="human_action_responded", actor=actor,
+        action_id=args.action_id.strip(),
+        payload={
+            "schema": HUMAN_ACTION_RESPONSE_SCHEMA_V3,
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "configuration_revision_sha256": args.configuration_revision.strip(),
+            "reason": args.reason.strip(),
+            "operation_key": args.operation_key.strip(),
+            "response_origin": "direct_recipient",
+            "selected_answers": selected_answers,
+            **authority,
+        },
+    )
+    if result.created:
+        raise ConfigError("HUMAN_ACTION_OPERATION_CONFLICT: retry unexpectedly created an event")
+    print(f"responded {result.action_id} (existing idempotent result)")
+    return True
+
+
+def cmd_human_action_respond(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = args.by.strip()
+    response_text = str(args.response or "").strip()
+    selected: dict[str, Any] = {}
+    grouped = getattr(args, "answers_json", None) is not None
+    if grouped:
+        if _retry_committed_grouped_response(config, args, actor):
+            return 0
+        require_human_action_write_readiness(
+            "human_action_responded", {"schema": HUMAN_ACTION_RESPONSE_SCHEMA_V3},
+            config=config,
+        )
+        rebuild_all(config)
+        conn = connect(config.db_path)
+        try:
+            initialize_schema(conn)
+            row = conn.execute(
+                "SELECT kind, contract_version, revision_sha256, questions_json FROM human_actions WHERE action_id=?",
+                (args.action_id.strip(),),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise ConfigError(f"HUMAN_ACTION_UNKNOWN: {args.action_id.strip()}")
+        if str(row["revision_sha256"]) != args.expected_revision.strip():
+            raise ConfigError("HUMAN_ACTION_REVISION_STALE: refresh the action before answering")
+        if str(row["kind"]) != "choice" or str(row["contract_version"]) not in {HUMAN_ACTION_SCHEMA_V2, HUMAN_ACTION_SCHEMA_V3}:
+            raise ConfigError("HUMAN_ACTION_RESPONSE_INVALID: action is not a grouped v2 choice")
+        questions = json_loads(row["questions_json"], [])
+        selected = {"selected_answers": _grouped_answer_ids(args.answers_json, questions)}
+        response_text = "\n".join(
+            f"{question['prompt']}: {next(option['label'] for option in question['options'] if option['id'] == answer['selected_choice_id'])}"
+            for question, answer in zip(questions, selected["selected_answers"])
+        )
+    if args.choice:
+        choice_id = args.choice.strip()
+        rebuild_all(config)
+        conn = connect(config.db_path)
+        try:
+            initialize_schema(conn)
+            row = conn.execute(
+                "SELECT kind, revision_sha256, choice_options_json FROM human_actions "
+                "WHERE action_id=?",
+                (args.action_id.strip(),),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise ConfigError(f"HUMAN_ACTION_UNKNOWN: {args.action_id.strip()}")
+        if str(row["revision_sha256"]) != args.expected_revision.strip():
+            raise ConfigError("HUMAN_ACTION_REVISION_STALE: refresh the action before choosing")
+        if str(row["kind"]) != "choice":
+            raise ConfigError("HUMAN_ACTION_CHOICE_RESPONSE_INVALID: action is not a choice")
+        choice = next(
+            (
+                dict(option)
+                for option in json_loads(row["choice_options_json"], [])
+                if isinstance(option, dict) and str(option.get("id") or "") == choice_id
+            ),
+            None,
+        )
+        if choice is None:
+            raise ConfigError(
+                "HUMAN_ACTION_CHOICE_REVISION_STALE: option is not part of the "
+                "exact current action revision"
+            )
+        response_text = f"{choice['id']} — {choice['label']}: {choice['description']}"
+        selected = {"selected_choice_id": choice_id, "selected_choice": choice}
+    authority = _human_action_human_authority(
+        config,
+        actor,
+        action="respond",
+        detail=(
+            f"Human action: {args.action_id.strip()}\n"
+            f"Exact revision: {args.expected_revision.strip()}\n"
+            f"Response: {response_text}"
+        ),
+        configuration_revision=args.configuration_revision,
+    )
+    result = append_human_action_event(
+        config,
+        kind="human_action_responded",
+        actor=actor,
+        action_id=args.action_id.strip(),
+        payload={
+            "schema": HUMAN_ACTION_RESPONSE_SCHEMA_V3 if grouped else human_action_response_schema(response_text),
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "configuration_revision_sha256": args.configuration_revision.strip(),
+            "reason": args.reason.strip(),
+            "operation_key": args.operation_key.strip(),
+            "response_origin": "direct_recipient",
+            **({} if grouped else {"response_text": response_text}),
+            **selected,
+            **authority,
+        },
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"responded {result.action_id}{suffix}")
+    return 0
+
+
+def cmd_human_action_curate(args: argparse.Namespace) -> int:
+    config = load_config()
+    if bool(args.by) == bool(args.actor):
+        raise ConfigError("human action curation requires exactly one of --by or --from")
+    actor = args.by.strip() if args.by else _authoring_actor(config, explicit_actor=args.actor)
+    authority: dict[str, str] = {}
+    if args.by:
+        authority = _human_action_human_authority(
+            config,
+            actor,
+            action="curate",
+            detail=(
+                f"Human action: {args.action_id.strip()}\n"
+                f"Attention: {args.attention}\nReason: {args.reason.strip()}"
+            ),
+            configuration_revision=args.configuration_revision,
+        )
+    else:
+        _ensure_participant(config, actor, role="human-action curator")
+    result = append_human_action_event(
+        config,
+        kind="human_action_curated",
+        actor=actor,
+        action_id=args.action_id.strip(),
+        payload={
+            "schema": HUMAN_ACTION_SCHEMA,
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "expected_curation_revision_sha256": (args.expected_curation_revision.strip()),
+            "configuration_revision_sha256": args.configuration_revision.strip(),
+            "attention_code": args.attention,
+            "relative_order": args.relative_order,
+            "reason": args.reason.strip(),
+            "operation_key": args.operation_key.strip(),
+            **authority,
+        },
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"curated {result.action_id}\t{result.revision_sha256}{suffix}")
+    return 0
+
+
+def _cmd_human_action_simple_transition(
+    args: argparse.Namespace, *, kind: str, confirmation_action: str
+) -> int:
+    config = load_config()
+    if args.by and args.actor:
+        raise ConfigError("use only one of --by or --from")
+    actor = args.by.strip() if args.by else _authoring_actor(config, explicit_actor=args.actor)
+    authority: dict[str, str] = {}
+    if args.by:
+        authority = _human_action_human_authority(
+            config,
+            actor,
+            action=confirmation_action,
+            detail=(f"Human action: {args.action_id.strip()}\nReason: {args.reason.strip()}"),
+            configuration_revision=args.configuration_revision,
+        )
+    else:
+        _ensure_participant(config, actor, role="human-action author")
+    result = append_human_action_event(
+        config,
+        kind=kind,
+        actor=actor,
+        action_id=args.action_id.strip(),
+        payload={
+            "schema": HUMAN_ACTION_SCHEMA,
+            "expected_revision_sha256": args.expected_revision.strip(),
+            "configuration_revision_sha256": args.configuration_revision.strip(),
+            "reason": args.reason.strip(),
+            "operation_key": args.operation_key.strip(),
+            **authority,
+        },
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"{confirmation_action} {result.action_id}{suffix}")
+    return 0
+
+
+def cmd_human_action_withdraw(args: argparse.Namespace) -> int:
+    return _cmd_human_action_simple_transition(
+        args, kind="human_action_withdrawn", confirmation_action="withdrawn"
+    )
+
+
+def cmd_human_action_reopen(args: argparse.Namespace) -> int:
+    return _cmd_human_action_simple_transition(
+        args, kind="human_action_reopened", confirmation_action="reopened"
+    )
+
+
+def cmd_human_action_release_pin(args: argparse.Namespace) -> int:
+    if not args.by:
+        raise ConfigError("release-pin requires --by and direct human confirmation")
+    return _cmd_human_action_simple_transition(
+        args,
+        kind="human_action_human_pin_released",
+        confirmation_action="released pin for",
+    )
+
+
+def cmd_handoff_write(args: argparse.Namespace) -> int:
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="handoff author")
+    content = _read_optional_json_payload(args)
+    if not content:
+        raise ConfigError("handoff write requires --json or --file")
+    reserved = {"schema", "operation_key", "git_snapshot_sha256"}
+    overlap = sorted(reserved.intersection(content))
+    if overlap:
+        raise ConfigError("handoff JSON must not set CLI-bound fields: " + ", ".join(overlap))
+    git_snapshot_sha256 = ""
+    if args.capture_git:
+        try:
+            git_snapshot_sha256 = capture_git_snapshot_identity(
+                config.project_root,
+                deadline_monotonic=time.monotonic() + 5.0,
+            )
+        except GitChangeUnavailable as exc:
+            raise ConfigError(f"handoff Git snapshot unavailable: {exc}") from exc
+    result = append_handoff(
+        config,
+        actor=actor,
+        payload={
+            **content,
+            "schema": HANDOFF_SCHEMA,
+            "operation_key": args.operation_key.strip(),
+            "git_snapshot_sha256": git_snapshot_sha256,
+        },
+    )
+    suffix = "" if result.created else " (existing idempotent result)"
+    print(f"{result.handoff_id}\t{result.revision_sha256}{suffix}")
+    return 0
+
+
+def cmd_handoff_preview(args: argparse.Namespace) -> int:
+    from agent_mesh.core.handoff_context import preview_handoff_resume
+    from agent_mesh.store.sqlite import resolve_agent_instance
+
+    config = load_config()
+    payload = _read_optional_json_payload(args)
+    if not payload:
+        raise ConfigError("handoff preview requires --json or --file")
+    with open_read_model(
+        config, max_bytes=64 * 1024 * 1024, max_events=50_000,
+        deadline_monotonic=time.monotonic() + 10.0,
+    ) as snapshot:
+        actor = resolve_authoring_actor(
+            snapshot.records, default_actor=config.default_sender, explicit_actor=args.actor,
+            configured_participants=config.participants,
+        )
+        _ensure_participant(config, actor, role="handoff author")
+        selected = selected_agent_instance()
+        instance = resolve_agent_instance(snapshot.conn, selected) if selected else None
+        result = preview_handoff_resume(
+            config, snapshot, actor=actor, author_instance=str(instance["label"]) if instance else "",
+            payload=payload, operation_key=args.operation_key.strip(), capture_git=args.capture_git,
+            expected_head="" if args.expected_head == "none" else args.expected_head,
+            max_bytes=args.max_bytes,
+        )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_handoff_save(args: argparse.Namespace) -> int:
+    from agent_mesh.core.handoff import _one_line, save_handoff
+
+    config = load_config()
+    actor = _authoring_actor(config, explicit_actor=args.actor)
+    _ensure_participant(config, actor, role="handoff author")
+    content = _read_optional_json_payload(args)
+    if not content:
+        raise ConfigError("handoff save requires --json or --file")
+    expected_head = args.expected_head
+    if expected_head == "none":
+        expected_head = ""
+    result = save_handoff(
+        config,
+        actor=actor,
+        payload=content,
+        operation_key=args.operation_key.strip(),
+        capture_git=args.capture_git,
+        expected_head=expected_head,
+    )
+    print(
+        json.dumps(
+            {
+                "schema": "agent-mesh.handoff-save-receipt.v1",
+                "handoff_id": result.handoff_id,
+                "revision_sha256": result.revision_sha256,
+                "created": result.created,
+                "operation_key": args.operation_key.strip(),
+                "project": {"key": str(config.project_key), "store_id": str(config.store_id)},
+                "lane": _one_line(content["lane"], field="lane", max_bytes=128),
+                "resume_argv": ["agent-q", "handoff", "resume", result.handoff_id, "--json"],
+                "workbench": {
+                    "view": "handoffs",
+                    "id": result.handoff_id,
+                    "project_key": str(config.project_key),
+                    "store_id": str(config.store_id),
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
 BACKLOG_PAYLOAD_FIELDS = {
     "id",
     "title",
@@ -2740,15 +5960,25 @@ BACKLOG_PAYLOAD_FIELDS = {
     "owner_instance_id",
     "lane",
     "notes",
+    "human_attention",
     "workflow_origin",
     "refs",
 }
 
 
 def cmd_backlog_upsert(args: argparse.Namespace) -> int:
+    from agent_mesh.core.backlog_service import upsert_backlog_item
+
     config = load_config()
     actor = _authoring_actor(config, explicit_actor=args.actor)
-    _ensure_participant(config, actor, role="actor")
+    if actor not in config.participants:
+        raise ConfigError(
+            f"PARTICIPANT_UNKNOWN: actor {actor!r} is not in participants. "
+            "For work discovered in another registered project, create or identify "
+            "the source backlog item and run `agent-mesh backlog refer` from that "
+            "source project; a direct target backlog write requires explicit "
+            "target-project onboarding."
+        )
     json_payload = _read_optional_json_payload(args)
     write_mode = getattr(args, "backlog_write_mode", "upsert")
     requested_item_id = (getattr(args, "item_id", None) or str(json_payload.get("id", ""))).strip()
@@ -2759,12 +5989,71 @@ def cmd_backlog_upsert(args: argparse.Namespace) -> int:
         raise ConfigError("backlog update requires an item ID")
     if mint_item_id and not (args.title or str(json_payload.get("title", "")).strip()):
         raise ConfigError("backlog creation requires --title or JSON field title")
+    operation = _operation_from_args(
+        args,
+        domain="backlog",
+        action=write_mode,
+        input_value={
+            "actor": actor,
+            "write_mode": write_mode,
+            "requested_item_id": requested_item_id or None,
+            "json_payload": json_payload,
+            "fields": {
+                field: getattr(args, field, None)
+                for field in (
+                    "title",
+                    "item_type",
+                    "summary",
+                    "root_cause_summary",
+                    "architectural_category",
+                    "status",
+                    "priority",
+                    "launch_scope",
+                    "release_phase",
+                    "production_state",
+                    "disposition",
+                    "owner_hint",
+                    "owner_instance",
+                    "lane",
+                    "notes",
+                    "requires_human_attention",
+                    "clear_human_attention",
+                    "attention_reason",
+                    "workflow_origin",
+                    "ref",
+                )
+            },
+        },
+    )
 
     lock_handle = acquire(config.agent_dir / ".mail-lock")
     last_event_seq = None
     try:
         recover(config.events_path, config.agent_dir)
         rebuild_all(config)
+        prior = find_write_operation(read_event_records(config.events_path), operation)
+        if prior is not None:
+            record = dict(prior)
+            last_event_seq = record.get("event_seq")
+            item_id = str(record["entity_id"])
+            prior_payload = record.get("payload", {})
+            prior_intent = str(prior_payload.get("write_intent") or write_mode)
+            action = (
+                "upserted"
+                if write_mode == "upsert"
+                else ("created" if prior_intent == "create" else "updated")
+            )
+            return _emit_write_receipt(
+                args,
+                config,
+                record=record,
+                domain="backlog",
+                action=write_mode,
+                identifier=item_id,
+                created=False,
+                derived_state_available=True,
+                text_result=f"{action} {item_id}",
+            )
         json_owner_instance = json_payload.get("owner_instance_id")
         owner_instance_ref = (getattr(args, "owner_instance", None) or "").strip()
         if not owner_instance_ref and json_owner_instance is not None:
@@ -2796,31 +6085,195 @@ def cmd_backlog_upsert(args: argparse.Namespace) -> int:
             write_intent = "update"
         else:
             write_intent = "create"
-        payload = _merge_backlog_payload(existing, json_payload, args, item_id=item_id)
-        if not payload.get("title"):
-            raise ConfigError(
-                f"backlog upsert requires --title for new item {item_id}; "
-                "partial updates are only allowed after the item exists"
-            )
-        payload["write_intent"] = write_intent
-        event = Event(
-            event_id=generate_event_id(),
-            occurred_utc=occurred_utc,
-            actor=actor,
-            kind="backlog_item_upserted",
-            entity_id=item_id,
-            thread_id=item_id,
-            payload=payload,
+        def prepare_payload():
+            payload = _merge_backlog_payload(existing, json_payload, args, item_id=item_id)
+            human_attention = payload.get("human_attention")
+            if isinstance(human_attention, dict) and human_attention.get("required"):
+                _ensure_participant(config, str(human_attention["recipient"]), role="human Attention recipient")
+            return payload
+
+        record, created, derived_state_available = upsert_backlog_item(
+            config, lock_handle=lock_handle, actor=actor, item_id=item_id,
+            occurred_utc=occurred_utc, write_intent=write_intent, prepare_payload=prepare_payload,
+            commit=lambda event: _canonical_event_after_write(
+                config, event=event, operation=operation, lock_handle=lock_handle,
+            ),
         )
-        result = append_event(config.events_path, event, lock_acquired=True)
-        last_event_seq = result.event.event_seq
+        last_event_seq = record.get("event_seq")
     finally:
         lock_handle.release(last_event_seq=last_event_seq)
     if write_mode == "upsert":
         action = "upserted"
     else:
         action = "created" if write_intent == "create" else "updated"
-    print(f"{action} {item_id}")
+    item_id = str(record["entity_id"])
+    return _emit_write_receipt(
+        args,
+        config,
+        record=record,
+        domain="backlog",
+        action=write_mode,
+        identifier=item_id,
+        created=created,
+        derived_state_available=derived_state_available,
+        text_result=f"{action} {item_id}",
+    )
+
+
+def cmd_backlog_tracking_control(args: argparse.Namespace) -> int:
+    """Run one explicitly confirmed, human-intended backlog tracking control."""
+
+    if not sys.stdin.isatty():
+        raise ConfigError(
+            "backlog tracking requires a human-intended action in an interactive terminal; "
+            "use the authenticated Workbench control instead"
+        )
+    config = load_config()
+    actor = str(args.by or "").strip()
+    _ensure_participant(config, actor, role="tracking human")
+    item_id = str(args.item_id or "").strip()
+    operation = str(args.tracking_operation)
+    reason = str(args.reason or "").strip()
+    operation_key = str(args.operation_key or "").strip()
+    if not item_id or not reason or not operation_key:
+        raise ConfigError("backlog tracking item, reason, and operation key are required")
+
+    records = read_event_records(config.events_path)
+    prior_payload = None
+    for record in records:
+        candidate = record.get("payload")
+        if (
+            record.get("kind") == BACKLOG_TRACKING_EVENT_KIND
+            and isinstance(candidate, dict)
+            and candidate.get("operation_key") == operation_key
+        ):
+            prior_payload = normalize_backlog_tracking_payload(candidate)
+            break
+    if prior_payload is not None:
+        expected_retry = {
+            "item_id": item_id,
+            "operation": operation,
+            "recipient": actor,
+            "reason": reason,
+            "human_source": "interactive_cli",
+        }
+        if any(prior_payload[key] != value for key, value in expected_retry.items()):
+            raise ConfigError(
+                "backlog tracking operation key was already used for different content"
+            )
+        payload = prior_payload
+    else:
+        rebuild_all(config)
+        conn = connect(config.db_path)
+        try:
+            initialize_schema(conn)
+            row = conn.execute("SELECT * FROM backlog_items WHERE id=?", (item_id,)).fetchone()
+            if row is None:
+                raise ConfigError(f"backlog item not found: {item_id}")
+            configuration = conn.execute(
+                "SELECT enabled, recipients_json, revision_sha256 "
+                "FROM human_action_configuration WHERE singleton_id=1"
+            ).fetchone()
+            if configuration is None or not bool(configuration["enabled"]):
+                raise ConfigError("backlog tracking human-action authority is disabled")
+            recipients = json_loads(configuration["recipients_json"], [])
+            if actor not in recipients:
+                raise ConfigError(f"backlog tracking actor {actor!r} is not a configured recipient")
+            backlog_revision = backlog_projection_revision_sha256(row)
+            configuration_revision = str(configuration["revision_sha256"] or "")
+        finally:
+            conn.close()
+        context = backlog_tracking_context(
+            records,
+            item_id,
+            backlog_revision_sha256=backlog_revision,
+            configuration_revision_sha256=configuration_revision,
+        )
+        if operation == "track":
+            expected_tracking_revision = EMPTY_BACKLOG_TRACKING_REVISION
+        elif operation == "withdraw_tracking":
+            active = context["active_tracking"]
+            if not isinstance(active, dict):
+                raise ConfigError("backlog tracking is not active")
+            expected_tracking_revision = str(active["revision_sha256"])
+        else:
+            expected_tracking_revision = str(context["active_legacy_revision_sha256"])
+            if not expected_tracking_revision:
+                raise ConfigError("active legacy backlog attention is unavailable")
+        payload = {
+            "schema": BACKLOG_TRACKING_SCHEMA,
+            "mail_schema_version": BACKLOG_TRACKING_MAIL_SCHEMA_VERSION,
+            "item_id": item_id,
+            "operation": operation,
+            "recipient": actor,
+            "reason": reason,
+            "expected_backlog_revision_sha256": backlog_revision,
+            "expected_tracking_revision_sha256": expected_tracking_revision,
+            "configuration_revision_sha256": configuration_revision,
+            "operation_key": operation_key,
+            "human_source": "interactive_cli",
+            "human_authority_mode": "human_action_recipients",
+            "human_authority_revision": configuration_revision,
+            "revision_sha256": EMPTY_BACKLOG_TRACKING_REVISION,
+        }
+        payload["revision_sha256"] = backlog_tracking_revision_sha256(payload)
+
+    confirmation_verb = {
+        "track": "TRACK",
+        "withdraw_tracking": "UNTRACK",
+        "withdraw_legacy": "WITHDRAW LEGACY ATTENTION",
+    }[operation]
+    confirmation = f"{confirmation_verb} {item_id}"
+    machine_output = _machine_write_output(args)
+    preview_stream = sys.stderr if machine_output else sys.stdout
+    print(f"Backlog item: {item_id}", file=preview_stream)
+    print(f"Control: {operation}", file=preview_stream)
+    print(f"Human recipient: {actor}", file=preview_stream)
+    print(f"Reason: {reason}", file=preview_stream)
+    print(
+        f"Target revision: {payload['expected_backlog_revision_sha256']}",
+        file=preview_stream,
+    )
+    print(
+        f"Tracking revision: {payload['expected_tracking_revision_sha256']}",
+        file=preview_stream,
+    )
+    print(
+        "This confirms a local human-intended control; it does not prove physical "
+        "presence or a second factor.",
+        file=preview_stream,
+    )
+    if machine_output:
+        print(f"Type {confirmation} to continue: ", end="", flush=True, file=sys.stderr)
+        answer = input()
+    else:
+        answer = input(f"Type {confirmation} to continue: ")
+    if answer.strip() != confirmation:
+        print("backlog tracking cancelled", file=sys.stderr)
+        return 1
+
+    result = append_backlog_tracking_control(config, actor=actor, payload=payload)
+    if _machine_write_output(args):
+        print(
+            json.dumps(
+                {
+                    "schema": "agent-mesh.backlog-human-tracking-write-result.v1",
+                    "ok": True,
+                    "outcome": "replayed" if result.replayed else "committed",
+                    "event_id": result.event_id,
+                    "event_seq": result.event_seq,
+                    "item_id": result.item_id,
+                    "operation": result.operation,
+                    "revision_sha256": result.revision_sha256,
+                    "operation_key": result.operation_key,
+                    "replayed": result.replayed,
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        replayed = " (identical retry)" if result.replayed else ""
+        print(f"{operation} {item_id}{replayed}")
     return 0
 
 
@@ -2872,9 +6325,36 @@ def cmd_backlog_refer(args: argparse.Namespace) -> int:
         apply=args.apply,
         record_only=args.record_only,
     )
+    if args.participant_attribution_v2:
+        if args.use_existing:
+            print(
+                "target action: append-only referral link to "
+                f"{target_project.key}:{args.use_existing}"
+            )
+        else:
+            proposed_v2_target_id = target_item_id_for_referral(referral_id)
+            print(
+                "target action: create exactly "
+                f"{target_project.key}:{proposed_v2_target_id}; use --use-existing "
+                "TARGET-BKL-ID to choose linking instead"
+            )
+        print(
+            "attribution: source home participant on a closed v2 receipt; "
+            "no target-local instance or shadow identity"
+        )
+        print(
+            "permitted target write: one new referral item, or one append-only link "
+            "to the explicitly selected target item"
+        )
 
     if not args.apply and not args.record_only:
-        if duplicate_candidates and not args.use_existing:
+        if args.participant_attribution_v2:
+            print(
+                "requested action: choose the displayed exact create target or rerun with "
+                "--use-existing TARGET-BKL-ID for link review. D035 apply remains unavailable "
+                "until installed-reader proof and separate operation-bound human activation."
+            )
+        elif duplicate_candidates and not args.use_existing:
             choices = ", ".join(
                 f"{target_project.key}:{item_id}" for item_id in duplicate_candidates
             )
@@ -2889,6 +6369,13 @@ def cmd_backlog_refer(args: argparse.Namespace) -> int:
                 "rerun with --apply; otherwise rerun with --record-only and ask for target scope"
             )
         return 0
+
+    if args.participant_attribution_v2 and args.apply:
+        raise ConfigError(
+            "BACKLOG_REFERRAL_V2_DISABLED: apply requires a reviewed D035 supported-reader "
+            "manifest digest, source and target schema-2 compatibility-fence config digests, "
+            "and a separate human activation event and revision. No v2 event was written."
+        )
 
     intent_event_id = _ensure_source_referral_intent(
         source_config,
@@ -3021,32 +6508,50 @@ def cmd_backlog_refer(args: argparse.Namespace) -> int:
 
 
 def cmd_backlog_link(args: argparse.Namespace) -> int:
+    from agent_mesh.core.backlog_service import link_backlog_reference
+
     config = load_config()
     actor = _authoring_actor(config, explicit_actor=args.actor)
     _ensure_participant(config, actor, role="actor")
+    payload = {
+        "item_id": args.item_id,
+        "ref_type": args.ref_type,
+        "ref_value": args.ref_value,
+    }
+    operation = _operation_from_args(
+        args,
+        domain="backlog",
+        action="link",
+        input_value={"actor": actor, **payload},
+    )
     lock_handle = acquire(config.agent_dir / ".mail-lock")
     last_event_seq = None
     try:
-        if not args.allow_missing_item and _backlog_item_payload(config, args.item_id) is None:
-            raise ConfigError(f"backlog item not found: {args.item_id}")
-        event = Event(
-            event_id=generate_event_id(),
-            actor=actor,
-            kind="backlog_link_added",
-            entity_id=args.item_id,
-            thread_id=args.item_id,
-            payload={
-                "item_id": args.item_id,
-                "ref_type": args.ref_type,
-                "ref_value": args.ref_value,
-            },
+        def require_item():
+            if not args.allow_missing_item and _backlog_item_payload(config, args.item_id) is None:
+                raise ConfigError(f"backlog item not found: {args.item_id}")
+
+        record, created, derived_state_available = link_backlog_reference(
+            config, lock_handle=lock_handle, actor=actor, item_id=args.item_id,
+            ref_type=args.ref_type, ref_value=args.ref_value, require_item=require_item,
+            commit=lambda event: _canonical_event_after_write(
+                config, event=event, operation=operation, lock_handle=lock_handle,
+            ),
         )
-        result = append_event(config.events_path, event, lock_acquired=True)
-        last_event_seq = result.event.event_seq
+        last_event_seq = record.get("event_seq")
     finally:
         lock_handle.release(last_event_seq=last_event_seq)
-    print(f"linked {args.item_id} {args.ref_type}:{args.ref_value}")
-    return 0
+    return _emit_write_receipt(
+        args,
+        config,
+        record=record,
+        domain="backlog",
+        action="link",
+        identifier=args.item_id,
+        created=created,
+        derived_state_available=derived_state_available,
+        text_result=f"linked {args.item_id} {args.ref_type}:{args.ref_value}",
+    )
 
 
 def cmd_backlog_record(args: argparse.Namespace) -> int:
@@ -3054,6 +6559,18 @@ def cmd_backlog_record(args: argparse.Namespace) -> int:
     actor = _authoring_actor(config, explicit_actor=args.actor)
     _ensure_participant(config, actor, role="actor")
     details = _details_payload_from_args(args)
+    payload = {
+        "item_id": args.item_id,
+        "event_type": args.event_type,
+        "actor": actor,
+        "details": details,
+    }
+    operation = _operation_from_args(
+        args,
+        domain="backlog",
+        action="record",
+        input_value=payload,
+    )
     lock_handle = acquire(config.agent_dir / ".mail-lock")
     last_event_seq = None
     try:
@@ -3065,19 +6582,28 @@ def cmd_backlog_record(args: argparse.Namespace) -> int:
             kind="backlog_event_recorded",
             entity_id=args.item_id,
             thread_id=args.item_id,
-            payload={
-                "item_id": args.item_id,
-                "event_type": args.event_type,
-                "actor": actor,
-                "details": details,
-            },
+            payload=payload,
         )
-        result = append_event(config.events_path, event, lock_acquired=True)
-        last_event_seq = result.event.event_seq
+        record, created, derived_state_available = _canonical_event_after_write(
+            config,
+            event=event,
+            operation=operation,
+            lock_handle=lock_handle,
+        )
+        last_event_seq = record.get("event_seq")
     finally:
         lock_handle.release(last_event_seq=last_event_seq)
-    print(f"recorded {args.event_type} for {args.item_id}")
-    return 0
+    return _emit_write_receipt(
+        args,
+        config,
+        record=record,
+        domain="backlog",
+        action="record",
+        identifier=args.item_id,
+        created=created,
+        derived_state_available=derived_state_available,
+        text_result=f"recorded {args.event_type} for {args.item_id}",
+    )
 
 
 def cmd_check_refs(args: argparse.Namespace) -> int:
@@ -3608,7 +7134,7 @@ def _read_optional_json_payload(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "json_payload", None):
         raw = args.json_payload
     elif getattr(args, "json_file", None):
-        raw = args.json_file.read_text(encoding="utf-8")
+        raw = _read_utf8_file(args.json_file, label="JSON payload")
     if raw is None:
         return {}
     try:
@@ -3635,32 +7161,8 @@ def _backlog_item_payload_from_projection(
         row = conn.execute("SELECT * FROM backlog_items WHERE id=?", (item_id,)).fetchone()
         if row is None:
             return None
-        payload = json_loads(row["meta_json"], {})
-        if not isinstance(payload, dict):
-            payload = {}
-        payload.update(
-            {
-                "id": row["id"],
-                "title": row["title"],
-                "item_type": row["item_type"],
-                "summary": row["summary"],
-                "root_cause_summary": row["root_cause_summary"],
-                "architectural_category": row["architectural_category"],
-                "status": row["status"],
-                "priority": row["priority"],
-                "launch_scope": row["launch_scope"],
-                "release_phase": row["release_phase"],
-                "production_state": row["production_state"],
-                "disposition": row["disposition"],
-                "owner_hint": row["owner_hint"],
-                "owner_instance_id": row["owner_instance_id"],
-                "lane": row["lane"],
-                "notes": row["notes"],
-                "workflow_origin": row["workflow_origin"],
-                "refs": json_loads(row["refs_json"], []),
-            }
-        )
-        return payload
+        from agent_mesh.core.backlog_service import backlog_payload_from_row
+        return backlog_payload_from_row(row)
     finally:
         conn.close()
 
@@ -4152,12 +7654,9 @@ def _merge_backlog_payload(
     *,
     item_id: str,
 ) -> dict[str, Any]:
-    if json_payload.get("id") and str(json_payload["id"]) != item_id:
-        raise ConfigError(f"JSON id {json_payload['id']!r} does not match --id {item_id!r}")
-    payload: dict[str, Any] = dict(existing or {})
-    payload.update(json_payload)
-    payload["id"] = item_id
+    from agent_mesh.core.backlog_service import compose_backlog_payload
 
+    overrides = {}
     cli_field_map = {
         "title": "title",
         "item_type": "item_type",
@@ -4179,25 +7678,34 @@ def _merge_backlog_payload(
     for attr, key in cli_field_map.items():
         value = getattr(args, attr, None)
         if value is not None:
-            payload[key] = value
+            overrides[key] = value
 
-    refs = payload.get("refs", [])
-    if refs is None:
-        refs = []
-    if not isinstance(refs, list):
-        raise ConfigError("backlog refs must be a list")
-    refs = list(refs)
-    refs.extend(_parse_backlog_refs(args.ref))
-    payload["refs"] = refs_with_workflow_origin(
-        refs,
-        payload.get("workflow_origin"),
-        replace=bool(payload.get("workflow_origin")),
+    attention_recipient = getattr(args, "requires_human_attention", None)
+    clear_attention = bool(getattr(args, "clear_human_attention", False))
+    attention_reason = getattr(args, "attention_reason", None)
+    if attention_reason is not None and not (attention_recipient or clear_attention):
+        raise ConfigError(
+            "--attention-reason requires --requires-human-attention or --clear-human-attention"
+        )
+    if attention_recipient or clear_attention:
+        if attention_reason is None:
+            raise ConfigError(
+                "--attention-reason is required when changing human Attention. "
+                "New escalations also require a pending typed Human Action with recipient, "
+                "ask, reason, consequence, and exact backlog source_ref. "
+                "Keep unfinished preparation with its agent owner; use "
+                "agent-mesh human-action create --help for the complete payload."
+            )
+        overrides["human_attention"] = {
+            "schema": BACKLOG_HUMAN_ATTENTION_SCHEMA,
+            "required": bool(attention_recipient),
+            "recipient": str(attention_recipient or ""),
+            "reason": attention_reason,
+        }
+    return compose_backlog_payload(
+        existing, json_payload, item_id=item_id, overrides=overrides,
+        appended_refs=_parse_backlog_refs(args.ref),
     )
-
-    for key in BACKLOG_PAYLOAD_FIELDS - {"refs"}:
-        if payload.get(key) is None:
-            payload.pop(key, None)
-    return payload
 
 
 def _parse_backlog_refs(raw_refs: list[str]) -> list[dict[str, str]]:
@@ -4222,7 +7730,7 @@ def _details_payload_from_args(args: argparse.Namespace) -> dict[str, Any]:
         details.update(parsed)
     if args.details_file:
         try:
-            parsed = json.loads(args.details_file.read_text(encoding="utf-8"))
+            parsed = json.loads(_read_utf8_file(args.details_file, label="backlog details"))
         except json.JSONDecodeError as exc:
             raise ConfigError(f"invalid --details-file JSON: {exc.msg}") from exc
         if not isinstance(parsed, dict):
@@ -4317,6 +7825,44 @@ def _ensure_participants(config: AgentMeshConfig, names: list[str], *, role: str
         _ensure_participant(config, name, role=role)
 
 
+def _decision_refs_for_authoring(
+    config: AgentMeshConfig,
+    identifiers: list[str],
+) -> list[dict[str, str]]:
+    """Resolve explicit message decision refs without reinterpreting legacy strings."""
+
+    requested = list(dict.fromkeys(str(value).strip() for value in identifiers))
+    if not requested:
+        return []
+    for identifier in requested:
+        if not DECISION_ID_RE.fullmatch(identifier):
+            raise ConfigError(
+                "decision reference must be an exact public ID such as D034 or D038-S1: "
+                f"{identifier!r}"
+            )
+
+    rebuild_all(config)
+    conn = connect(config.db_path)
+    try:
+        initialize_schema(conn)
+        for identifier in requested:
+            rows = conn.execute(
+                "SELECT dec_ulid FROM decisions WHERE human_id=? ORDER BY dec_ulid",
+                (identifier,),
+            ).fetchall()
+            if not rows:
+                raise ConfigError(
+                    f"decision reference not found in the current project: {identifier}"
+                )
+            if len(rows) != 1:
+                raise ConfigError(
+                    f"decision reference is ambiguous in the current project: {identifier}"
+                )
+    finally:
+        conn.close()
+    return [{"type": "decision", "value": identifier} for identifier in requested]
+
+
 def _resolve_decision_or_die(config: AgentMeshConfig, identifier: str) -> str:
     rebuild_all(config)
     conn = connect(config.db_path)
@@ -4375,16 +7921,9 @@ def _decision_metadata_snapshot(
             )
         ]
         verification = [
-            {
-                "command": str(item["command"]),
-                "execution_mode": str(item["execution_mode"]),
-                "argv": json_loads(item["argv_json"], None),
-                "expected_signal": str(item["expected_signal"]),
-                "runtime_cost": item["runtime_cost"],
-                "drift_risk": item["drift_risk"],
-            }
+            decision_verification_from_projection(item)
             for item in conn.execute(
-                "SELECT command, execution_mode, argv_json, expected_signal, "
+                "SELECT command, execution_mode, argv_json, definition_json, expected_signal, "
                 "runtime_cost, drift_risk "
                 "FROM decision_verifications "
                 "WHERE dec_ulid=? ORDER BY rowid",
@@ -4417,6 +7956,33 @@ def _decision_metadata_snapshot(
             (dec_ulid,),
         ):
             evidence.setdefault(str(item["evidence_kind"]), []).append(str(item["ref_value"]))
+        invariants = [
+            json_loads(item["invariant_json"], {})
+            for item in conn.execute(
+                "SELECT invariant_json FROM decision_invariants "
+                "WHERE dec_ulid=? ORDER BY ordinal, invariant_id",
+                (dec_ulid,),
+            )
+        ]
+        invariant_issues = invariant_resolution_issues(
+            conn,
+            config.project_root,
+            invariants=invariants,
+            required_checks=checks,
+            verification=verification,
+        )
+        invariant_activation_issues = (
+            invariant_activation_acceptance_issues(
+                conn,
+                dec_ulid=dec_ulid,
+                tier=str(row["tier"]),
+            )
+            if str(row["status"]) == "proposed"
+            else ()
+        )
+        from agent_mesh.core.decision_projection import decision_contract_documents_from_projection
+
+        contract_documents = decision_contract_documents_from_projection(conn, dec_ulid)
     finally:
         conn.close()
     if row is None:
@@ -4454,6 +8020,9 @@ def _decision_metadata_snapshot(
         "required_checks": checks,
         "verification": verification,
         "assumptions": assumptions,
+        "invariants": invariants,
+        "invariant_resolution_issues": list(invariant_issues),
+        "invariant_activation_issues": list(invariant_activation_issues),
         "evidence": evidence,
         "review_policy": normalize_decision_review_policy(
             meta.get("review_policy", {}), allow_extensions=True
@@ -4468,6 +8037,12 @@ def _decision_metadata_snapshot(
             "evidence": snapshot["evidence"],
             "review_policy": meta.get("review_policy", {}),
         }
+    if snapshot["contract_version"] >= 6:
+        digest_kwargs["invariants"] = snapshot["invariants"]
+    if snapshot["contract_version"] == 8:
+        snapshot["contract_documents"] = contract_documents
+        digest_kwargs["decision_contract_version"] = 8
+        digest_kwargs["contract_documents"] = snapshot["contract_documents"]
     snapshot["revision_sha"] = decision_revision_digest(
         decision_id=snapshot["dec_ulid"],
         human_id=snapshot["human_id"],
@@ -4500,6 +8075,11 @@ def _require_complete_decision(snapshot: dict[str, Any]) -> None:
         exemptions=snapshot["exemptions"],
         generated_artifact_paths=snapshot["generated_artifact_paths"],
     )
+    issues = (
+        *issues,
+        *snapshot.get("invariant_activation_issues", []),
+        *snapshot.get("invariant_resolution_issues", []),
+    )
     if issues:
         detail = "; ".join(issues)
         raise ConfigError(
@@ -4525,13 +8105,51 @@ def _reject_conflicting_clear_flag(
 
 def _decision_body_from_args(args: argparse.Namespace) -> str:
     if args.from_file:
-        return args.from_file.read_text(encoding="utf-8")
+        return _read_utf8_file(args.from_file, label="decision body")
     return generated_decision_body(
         args.human_id,
         title=args.title,
         context=args.context,
         decision=args.decision,
     )
+
+
+def _read_utf8_file(path: Path, *, label: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise CliWriteError(
+            "INPUT_FILE_UNAVAILABLE",
+            f"could not read {label} file {path}: {exc}",
+        ) from exc
+
+
+def _decision_invariants_from_file(path: Path | None) -> list[dict[str, Any]]:
+    if path is None:
+        return []
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"could not read structured invariants JSON: {exc}") from exc
+    if not isinstance(value, list):
+        raise ConfigError("structured invariants JSON must contain one array")
+    try:
+        return normalize_decision_invariants(value)
+    except DecisionInvariantError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _decision_verification_from_file(path: Path) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"could not read safe verification JSON: {exc}") from exc
+    if not isinstance(value, list):
+        raise ConfigError("safe verification JSON must contain one array")
+    try:
+        return normalize_decision_verification(value, reject_unsafe=True)
+    except DecisionVerificationError as exc:
+        raise ConfigError(str(exc)) from exc
 
 
 def _write_body(config: AgentMeshConfig, body: str) -> tuple[str, str, int]:
@@ -4554,26 +8172,32 @@ def _new_decision_id() -> str:
 
 
 def _allocate_backlog_id(config: AgentMeshConfig, *, occurred_utc: str) -> str:
-    instant = datetime.fromisoformat(occurred_utc.replace("Z", "+00:00"))
-    if instant.tzinfo is None:
-        instant = instant.replace(tzinfo=UTC)
-    date_stamp = instant.astimezone(ZoneInfo(config.project_timezone)).strftime("%Y%m%d")
-    pattern = re.compile(rf"^BKL-{date_stamp}-(\d+)$")
+    from agent_mesh.core.backlog_service import allocate_backlog_id
+
     conn = connect(config.db_path)
     try:
         initialize_schema(conn)
-        rows = conn.execute(
-            "SELECT id FROM backlog_items WHERE id LIKE ?",
-            (f"BKL-{date_stamp}-%",),
-        ).fetchall()
+        item_ids = [row["id"] for row in conn.execute("SELECT id FROM backlog_items")]
     finally:
         conn.close()
-    sequences = [
-        int(match.group(1))
-        for row in rows
-        if (match := pattern.fullmatch(str(row["id"]))) is not None
-    ]
-    return f"BKL-{date_stamp}-{max(sequences, default=0) + 1:02d}"
+    return allocate_backlog_id(item_ids, occurred_utc=occurred_utc,
+                               project_timezone=config.project_timezone)
+
+
+def _allocate_decision_human_id(config: AgentMeshConfig) -> str:
+    conn = connect(config.db_path)
+    try:
+        initialize_schema(conn)
+        rows = conn.execute("SELECT human_id FROM decisions").fetchall()
+    finally:
+        conn.close()
+    sequences = []
+    for row in rows:
+        match = re.match(r"^D(\d+)(?:-|$)", str(row["human_id"]))
+        if match is not None:
+            sequences.append(int(match.group(1)))
+    width = max(3, max((len(str(value)) for value in sequences), default=3))
+    return f"D{max(sequences, default=0) + 1:0{width}d}"
 
 
 def _allocate_agent_instance_id(config: AgentMeshConfig, *, occurred_utc: str) -> str:

@@ -1,7 +1,8 @@
 # Privacy and Git Sharing
 
 Agent Mesh state can contain participant and AI-agent instance identities,
-request and response text, decision records, source paths, and uploaded
+request and response text, decision records, agent rulings and their assumptions,
+source paths, and uploaded
 attachments. Treat `.agent-mesh/` as project data, not as harmless generated
 metadata.
 
@@ -12,6 +13,60 @@ only as a SHA-256 digest; the raw reference is not written to canonical state.
 The digest can still act as a correlator, so do not treat it as anonymous data.
 Instance attribution applies only to promoted Agent Mesh records and does not
 automatically copy ordinary chat transcripts.
+
+Agent rulings are `project_private`. They can include concise assumptions,
+bounded repository paths, canonical references, authority metadata, and evidence
+references. Human acknowledgment or challenge does not make that content public.
+
+Handoffs are also `project_private`. They can contain objectives, completion
+claims, stop lines, assumptions, risks, next actions, and repository-relative
+artifact paths. Their bounded reader omits file contents, transcripts,
+credentials, and raw environment values by default, but free-form authored text
+can still contain private information. A reference does not publish or copy its
+target. Superseding a handoff preserves the earlier canonical bytes.
+
+Human actions are also `project_private`. Their asks, recommendations,
+consequences, local assumptions, evidence references, response text, Attention
+reasons, and delegated instructions can reveal personal preferences and private
+project context. The registered-project Needs You view reads explicitly adopted
+local stores but does not copy them into a combined database. Disablement hides
+the workflow; it does not delete or redact canonical records. Do not put secrets
+or unnecessary personal information in an action or delegation.
+
+Structured decision invariants and Current Rules projections are also
+`project_private`. Concise rule text, repository paths, canonical references,
+verification pointers, hashes, cursors, and optional generated Markdown can
+reveal private architecture and workflow details. Retrieval remains bounded to
+the configured repository and store, but a generated compatibility file follows
+the target repository's Git rules if it is written outside `.agent-mesh/`.
+Review that file before committing or sharing it. Disabling generation stops
+future updates; it does not delete a previously generated file or managed block.
+
+The Workbench Document Library is `sensitive_private` machine-local derived
+state. Its root grants, directory cursors, paths, file identities, digests,
+eligible UTF-8 Markdown or text, and omission diagnostics live under the private
+per-user Workbench authority. They are not appended to a project's canonical
+event log, copied into project directories, or provided by Agent Ops. Registered
+project roots are enrolled automatically. A chosen folder or the entire
+operating-system account home requires an exact resolved-path preview and direct
+human confirmation; agent query for either external scope is a separate grant
+that this authority unit does not expose or consume.
+
+Background traversal does not follow symbolic links, admit ambiguous hard
+links, cross devices, or enter configured hidden and sensitive namespaces. It
+also excludes browser profiles and application-support stores under the account
+Library, executables, and containers, and enforces per-file, per-refresh,
+document-row, retained-text, and persistent scan-queue bounds. The exact values
+and exclusion categories are included in the content-bound authorization preview.
+The default document list returns titles and non-sensitive state metadata, not
+physical paths or content digests. These exclusions reduce exposure; they
+do not prove that admitted text is non-sensitive. Revoking an external root
+purges locally indexed content and path/digest material no longer covered by an
+active root. It cannot delete source files, canonical history, browser history,
+backups, external copies, or content already delivered elsewhere. Human browsing,
+local indexing, agent query, pinning, and canonical promotion remain separate
+authorities; the current Library authority unit does not imply the later reader,
+search, pin, collection, deep-link, or promotion capabilities.
 
 ## Correction, redaction, retention, and export
 
@@ -44,6 +99,7 @@ explicitly:
 ```bash
 agent-mesh init \
   --participants human,agent \
+  --human-approvers human \
   --default-sender human \
   --default-recipient agent
 ```
@@ -72,6 +128,7 @@ able to read the canonical coordination history:
 ```bash
 agent-mesh init \
   --participants human,agent \
+  --human-approvers human \
   --default-sender human \
   --default-recipient agent \
   --state-sharing git-shared

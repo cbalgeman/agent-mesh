@@ -7,16 +7,21 @@ import os
 import re
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from agent_mesh.config import ConfigError, load_config, project_identity_status
 from agent_mesh.core.decision_schema import decision_completeness_issues
-from agent_mesh.store.read_model import ReadModelUnavailable, open_read_model
+from agent_mesh.store.read_model import (
+    ReadModelSnapshot,
+    ReadModelUnavailable,
+    open_read_model,
+)
 
 
-CONTRACT_VERSION = "7"
+CONTRACT_VERSION = "12"
 CONTRACT_TARGETS = {
     "agents": Path("AGENTS.md"),
     "claude": Path("CLAUDE.md"),
@@ -35,6 +40,11 @@ CONTRACT_BODY = """\
   materially expands.
 - Use `agent-q decisions list` and `agent-q decisions show <decision-id>` for
   decision lifecycle and metadata follow-up.
+- Use `agent-q --help` and nested `--help` before guessing command syntax. Use
+  `agent-q search <text> --json` for bounded current-project discovery across
+  canonical registers; narrow with repeatable `--domain` and use `--mode exact`
+  when matching a complete value. Unavailable domains and omitted rows are not
+  empty results.
 - Create decisions in Workbench's Decisions tab or with
   `agent-mesh decision propose`. Do not allocate an ID from memory.
 - A decision remains Proposed until a human directly approves it. Agents may
@@ -57,6 +67,27 @@ CONTRACT_BODY = """\
   not every assistant reply. Never mirror a complete chat transcript by default.
   Use concise bodies plus source context, body authority/fidelity, causal edges,
   and references to preserve provenance.
+- Record an agent ruling only when a bounded operational judgment should survive
+  chat. The exact active authoring instance must first have an open REQ addressed
+  to it with an explicit `ruling_scope`; a harness-native message is only a wake
+  signal. Read the immutable revision with `agent-q rulings authority <REQ-ID>
+  --json`, then use `agent-mesh ruling record --help` for the closed payload. A
+  ruling is evidence only, never a human decision, approval, or execution grant.
+  Without a qualifying REQ, create a new scoped REQ or use the decision or Human
+  Action domain; never infer ruling authority from prose.
+- When backlog work discovered in this project belongs to another registered
+  project, create or identify the source backlog item and run
+  `agent-mesh backlog refer <SOURCE-BKL-ID> --to <target-project> --reason <why>`
+  from the source project. Do not enter the target project and run a direct
+  backlog create under the source identity. Preview first; use `--apply` only
+  with explicit write scope for both repositories and the required target-side
+  instance mapping, otherwise use `--record-only` and relay the qualified source
+  item for target-local promotion.
+- Keep one canonical backlog item current at work boundaries. When starting
+  owned work, set that exact item to `in_progress`; before stopping, set its
+  truthful terminal, blocked, review, or planned status, then save the handoff.
+  Lane is organizational only: it drives Kanban but never implies execution or
+  Human Attention. Human Attention requires an explicit typed transition.
 - When a configured runtime supports it, route explicit durable delegation
   through Workbench Dispatch or `agent-q dispatches run` so the frozen policy,
   attempt, and material RES remain linked. Do not claim Agent Mesh intercepts
@@ -77,7 +108,8 @@ CONTRACT_BODY = """\
   unmanaged compatibility fallback, bind every Agent Mesh command from the chat
   with its public handle through global `--instance` or
   `AGENT_MESH_INSTANCE_ID`; never use a raw `AI-...` ID or borrow another chat's
-  handle.
+  handle. Treat an unbound bootstrap identity warning as actionable before the
+  first write; a rejected write returns the public-handle binding command.
 - Read instance-addressed work with `agent-q list --to-instance <handle>` and
   `agent-q backlog list --owner-instance <handle>`. Hand durable work to another
   active instance with request `--to-instance` or backlog `--owner-instance`;
@@ -86,11 +118,30 @@ CONTRACT_BODY = """\
 - A public instance handle survives process restarts until retired. It is not
   cryptographic authentication, does not preserve a provider's context window,
   and does not copy ordinary chat.
+- Discover installed agent operations with `agent-q context bootstrap`. At a
+  meaningful work boundary, use `agent-mesh handoff save --operation-key <key>
+  --file <checkpoint.json>` for one canonical checkpoint. Preserve steering,
+  acceptance criteria, constraints, verified evidence, uncertainty, and ordered
+  next work; use exact IDs and typed artifact paths so Mesh binds revisions.
+  Reuse the operation key only for retries of the same save and verify its receipt.
+- On fresh start or after compaction, use `agent-q handoff resume --lane <lane>
+  --json` or an exact HOF ID. Check current state, freshness, and omitted counts
+  before acting. Ambiguous lanes require an exact selection. Any Markdown
+  compatibility handoff is a generated read-only view of that same revision;
+  do not maintain a second authored checkpoint. Hooks use this same operation
+  only where their installed support is verified; otherwise invoke it explicitly.
+- Link relevant Needs You actions, decisions, and rulings in the checkpoint;
+  use `agent-q human-actions context`, `agent-q decisions rules`, and
+  `agent-q rulings list` with scoped selectors for details. Checkpoint order
+  does not change backlog priority or human Attention, and curator rights
+  never grant authority to answer or approve for the human.
 - Use `agent-mesh promote` for chat-sourced REQ/RES records. Use the native
   backlog and decision commands for those domains; do not squeeze them into
   mail events.
 - Record requests, responses, backlog changes, and decision changes through
-  Agent Mesh commands or Workbench, then verify the resulting record before
+  Agent Mesh commands or Workbench. For retryable CLI writes, supply a stable
+  `--operation-key` and request `--output json`; follow receipt argv arrays
+  without converting them to shell strings. Verify the resulting record before
   claiming completion.
 """
 START_PREFIX = "<!-- agent-mesh managed contract: start"
@@ -104,7 +155,6 @@ LEGACY_DECISION_WRITE_RE = re.compile(
     r"[^\n]{0,140}(?:decision[_ -]?log|decisions?)\.md"
     r"|(?:decision[_ -]?log|decisions?)\.md[^\n]{0,140}"
     r"(?:record|document|append|update|edit|write|authoritative|source[ -]of[ -]truth)"
-    r"|\bdecisions?\b[^\n]{0,80}\|?\s*`?(?:decision[_ -]?log|decisions?)\.md"
     r")"
 )
 NEGATED_LEGACY_DECISION_WRITE_RE = re.compile(
@@ -259,6 +309,7 @@ def contract_status(
     repo: Path,
     *,
     targets: list[str] | None = None,
+    _snapshot: ReadModelSnapshot | None = None,
 ) -> dict[str, Any]:
     from agent_mesh.core.context_delivery import default_delivery_report
 
@@ -276,7 +327,26 @@ def contract_status(
         )
     conflicts = legacy_decision_write_conflicts(config.project_root)
     identity = project_identity_status(config.project_root)
-    decision_health = decision_migration_status(config)
+    decision_health = decision_migration_status(config, _snapshot=_snapshot)
+    approval_configured = config.decision_approval.migrated
+    decision_approval = {
+        "configured": approval_configured,
+        "diagnosis": config.decision_approval_diagnosis,
+        "human_approvers": (
+            list(config.decision_approval.human_approvers or ())
+            if approval_configured
+            else []
+        ),
+        "remediation": (
+            None
+            if approval_configured
+            else (
+                "review the project participants and add a [decision_approval] table "
+                "with human_approvers = [\"<human participant>\"] "
+                "to .agent-mesh/config.toml"
+            )
+        ),
+    }
     healthy = (
         all(item["status"] == "current" for item in files)
         and not conflicts
@@ -288,6 +358,7 @@ def contract_status(
         "healthy": healthy,
         "adoption_ready": (
             healthy
+            and approval_configured
             and bool(decision_health["complete"])
             and not decision_health["migration_required"]
         ),
@@ -303,20 +374,31 @@ def contract_status(
         "conflicts": conflicts,
         "project_identity": identity,
         "decision_health": decision_health,
+        "decision_approval": decision_approval,
         "context_delivery": default_delivery_report(),
     }
 
 
-def decision_migration_status(config) -> dict[str, Any]:
+def decision_migration_status(
+    config,
+    *,
+    _snapshot: ReadModelSnapshot | None = None,
+) -> dict[str, Any]:
     """Report authoritative historical decisions that fail the current contract."""
 
     try:
-        with open_read_model(
-            config,
-            max_bytes=MAX_ADOPTION_DECISION_BYTES,
-            max_events=MAX_ADOPTION_DECISION_EVENTS,
-            deadline_monotonic=time.monotonic() + ADOPTION_DECISION_TIMEOUT_SECONDS,
-        ) as snapshot:
+        manager = (
+            nullcontext(_snapshot)
+            if _snapshot is not None
+            else open_read_model(
+                config,
+                max_bytes=MAX_ADOPTION_DECISION_BYTES,
+                max_events=MAX_ADOPTION_DECISION_EVENTS,
+                deadline_monotonic=time.monotonic()
+                + ADOPTION_DECISION_TIMEOUT_SECONDS,
+            )
+        )
+        with manager as snapshot:
             conn = snapshot.conn
             migrations: list[dict[str, Any]] = []
             rows = conn.execute(
@@ -451,7 +533,7 @@ def legacy_decision_write_conflicts(repo: Path) -> list[dict[str, Any]]:
             if (
                 not in_managed_block
                 and (
-                    LEGACY_DECISION_WRITE_RE.search(line)
+                    (".md" in line.lower() and LEGACY_DECISION_WRITE_RE.search(line))
                     or (
                         path in decision_document_set
                         and LEGACY_DECISION_DOCUMENT_WRITE_RE.search(line)
@@ -476,8 +558,8 @@ def _legacy_decision_document_candidates(root: Path) -> list[Path]:
     """Find likely writable Markdown decision registers without scanning source trees."""
 
     search_roots = [root]
-    for relative in ("docs", "documentation"):
-        candidate = root / relative
+    for relative_name in ("docs", "documentation"):
+        candidate = root / relative_name
         if candidate.is_dir() and not candidate.is_symlink():
             search_roots.append(candidate)
 
@@ -487,8 +569,8 @@ def _legacy_decision_document_candidates(root: Path) -> list[Path]:
         for path in iterator:
             if not path.is_file() or path.is_symlink():
                 continue
-            relative = path.relative_to(root)
-            normalized_parts = {part.lower() for part in relative.parts[:-1]}
+            relative_path = path.relative_to(root)
+            normalized_parts = {part.lower() for part in relative_path.parts[:-1]}
             if DECISION_DOCUMENT_STEM_RE.search(path.stem) or any(
                 DECISION_DOCUMENT_STEM_RE.search(part) for part in normalized_parts
             ):

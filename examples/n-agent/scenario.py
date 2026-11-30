@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import subprocess
 import sys
@@ -24,11 +23,14 @@ def main() -> int:
     os.chdir(workdir)
 
     participants = [f"agent-{index}" for index in range(1, n + 1)]
+    configured_participants = ["human", *participants]
     run_mail(
         [
             "init",
             "--participants",
-            ",".join(participants),
+            ",".join(configured_participants),
+            "--human-approvers",
+            "human",
             "--default-sender",
             participants[0],
             "--no-register",
@@ -39,7 +41,7 @@ def main() -> int:
     scenario_solo_write(participants)
     scenario_broadcast(participants)
     scenario_response_modes(participants)
-    scenario_multi_reviewer_decision(participants)
+    scenario_human_decision_approval(participants)
     scenario_triage_disagreement(participants)
     scenario_outboxes(participants)
     scenario_alias_all(participants)
@@ -112,11 +114,11 @@ def scenario_response_modes(participants: list[str]) -> None:
     assert response_count(req_multi) == len(responders)
 
 
-def scenario_multi_reviewer_decision(participants: list[str]) -> None:
+def scenario_human_decision_approval(participants: list[str]) -> None:
     config = load_config(Path.cwd())
     body_path, body_sha, body_bytes = decision_body(config.agent_dir, "N-agent decision body")
-    reviewers = participants[1:]
-    quorum = math.ceil(len(reviewers) / 2) if reviewers else 0
+    reviewers = ["human"]
+    quorum = 1
     dec_ulid = "dec_n_agent"
     append(
         "decision_proposed",
@@ -126,10 +128,10 @@ def scenario_multi_reviewer_decision(participants: list[str]) -> None:
         {
             "human_id": "D900",
             "aliases": [],
-            "title": "N-agent quorum fixture",
+            "title": "Human-governed N-agent fixture",
             "tier": "architecture_contract",
             "context": "N-agent fixture",
-            "decision": "Quorum scales with participant count.",
+            "decision": "Human approval remains separate from agent participants.",
             "rejected_alternatives": [],
             "consequences": [],
             "affected_code_globs": [],
@@ -153,13 +155,7 @@ def scenario_multi_reviewer_decision(participants: list[str]) -> None:
     )
     rebuild_all(config)
     assert decision_status("D900") == "proposed"
-    if not reviewers:
-        return
-    for reviewer in reviewers[: max(0, quorum - 1)]:
-        accept_decision(dec_ulid, reviewer)
-    rebuild_all(config)
-    assert decision_status("D900") == "proposed"
-    accept_decision(dec_ulid, reviewers[quorum - 1])
+    accept_decision(dec_ulid, reviewers[0])
     rebuild_all(config)
     assert decision_status("D900") == "in_force"
 
@@ -191,7 +187,10 @@ def scenario_outboxes(participants: list[str]) -> None:
     rebuild_all(config)
     render_all(config)
     outboxes = sorted((config.views_dir).glob("outbox-*.md"))
-    assert {path.name for path in outboxes} == {f"outbox-{name}.md" for name in participants}
+    assert {path.name for path in outboxes} == {
+        "outbox-human.md",
+        *(f"outbox-{name}.md" for name in participants),
+    }
 
 
 def scenario_alias_all(participants: list[str]) -> None:
@@ -306,7 +305,8 @@ def append(kind: str, entity_id: str, thread_id: str, actor: str, payload: dict)
 
 def write_config(participants: list[str]) -> None:
     text = default_config_text(
-        participants=participants,
+        participants=["human", *participants],
+        human_approvers=["human"],
         default_sender=participants[0] if participants else "",
         default_recipient=participants[0] if participants else "",
     )

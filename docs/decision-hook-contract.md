@@ -13,8 +13,13 @@ agent-q decisions preflight --path src/example.py --digest
 
 The digest is a bounded projection of the machine-readable JSON. It includes the
 decision title, one-line rule when authored, canonical tier and validity,
-effective advisory state, path match, body digest, and verification commands.
+effective advisory state, `requires_check` or `advisory` disposition, path
+match, body digest, and verification commands.
 The JSON envelope remains the interoperable contract and source for automation.
+When `--include-proposed` is used, the digest places a separately labelled
+**NON-ENFORCING** preview after authoritative decisions, includes at most three
+Proposed decisions, and reports deterministic omissions. The complete digest
+remains limited to 9,000 UTF-8 bytes; use the JSON form for the full envelope.
 
 ## Invocation
 
@@ -83,6 +88,8 @@ The harness, not Agent Mesh, owns provider integration and task-local state:
    from the initial task preflight. Never mark that path seen.
 6. Inject only complete, bounded context into the agent session.
 7. Never translate `effective_enforcement=advisory` into a blocking decision.
+8. Treat `requires_check` as a bounded executable verification pointer, not as
+   permission to block or as evidence that the check already ran.
 
 The reference adapter in `examples/decision-hook/harness.py` demonstrates this
 task-local seen-path behavior without depending on a particular provider or
@@ -123,11 +130,20 @@ over the provider-neutral task preflight. Copy it to
 
 The adapter reads Claude's `tool_input.file_path`, requires it to remain under
 `CLAUDE_PROJECT_DIR`, invokes `agent-q` as explicit argv from that repository,
-and returns the digest through `hookSpecificOutput.additionalContext`. It never
-returns a permission decision. Invalid or incomplete context becomes a visible
-advisory reminder while the 0.4.0 policy leaves the edit unblocked. This follows
-Claude Code's current documented `PreToolUse` JSON contract; verify the external
-hook contract when upgrading Claude Code:
+and returns the digest through `hookSpecificOutput.additionalContext`. It opts
+into the bounded Proposed preview, which is visibly non-enforcing and never
+displaces the authoritative ordering. It never returns a permission decision.
+Invalid or incomplete context becomes a visible advisory reminder while the
+advisory policy leaves the edit unblocked.
+
+This static recipe intentionally keeps no cross-process task or context-epoch
+state, so a runtime may invoke it more than once for the same path. It does not
+copy the resident managed contract into its output. Runtimes that need
+once-per-path or post-compaction delivery must use the provider-neutral adapter
+state machine and prove the applicable lifecycle mapping; this recipe alone is
+only a reported integration, not verified automatic delivery. It follows Claude
+Code's current documented `PreToolUse` JSON contract; verify the external hook
+contract when upgrading Claude Code:
 <https://code.claude.com/docs/en/hooks#pretooluse>.
 
 ## Shell example

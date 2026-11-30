@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "my-agent-mesh"
-version = "0.4.2"
+version = "0.5.0"
 description = "Local, auditable coordination and decision tracking for human and AI-agent teams"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,6 +30,7 @@ Issues = "https://github.com/cbalgeman/agent-mesh/issues"
 Changelog = "https://github.com/cbalgeman/agent-mesh/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
+mcp = ["mcp==2.2.0", "jsonschema>=4.25,<5"]
 test = [
     "pytest>=7",
     "ruff==0.16.6",
@@ -38,9 +39,13 @@ test = [
 [project.scripts]
 agent-mesh = "agent_mesh.cli.mail:main"
 agent-q = "agent_mesh.cli.q:main"
+agent-mesh-mcp = "agent_mesh.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"agent_mesh.core" = ["maintenance_role_reader_fixture.jsonl", "maintenance_role_reader_fixture.toml"]
 
 [tool.ruff]
 line-length = 100

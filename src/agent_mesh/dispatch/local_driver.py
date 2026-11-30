@@ -35,17 +35,20 @@ from .runtime_registry import (
     RuntimePreflightCheck,
 )
 from .types import AgentLaunchResult, AgentLaunchSpec, AgentRunRequest
+from .versioning import runtime_version_check
 
 
 LOCAL_DRIVER_MANIFEST_SCHEMA = "agent-mesh.runtime-driver-manifest.v1"
 LOCAL_DRIVER_PROBE_REQUEST_SCHEMA = "agent-mesh.runtime-driver-probe-request.v1"
 LOCAL_DRIVER_PROBE_RESPONSE_SCHEMA = "agent-mesh.runtime-driver-probe-response.v1"
+LOCAL_DRIVER_ERROR_SCHEMA = "agent-mesh.runtime-driver-error.v1"
 LOCAL_DRIVER_LAUNCH_REQUEST_SCHEMA = "agent-mesh.runtime-driver-launch-request.v1"
 MAX_LOCAL_DRIVER_MANIFEST_BYTES = 32 * 1024
 MAX_LOCAL_DRIVER_ENTRYPOINT_BYTES = 16 * 1024 * 1024
 MAX_LOCAL_DRIVER_PROBE_REQUEST_BYTES = 32 * 1024
 MAX_LOCAL_DRIVER_PROBE_STDOUT_BYTES = 64 * 1024
 MAX_LOCAL_DRIVER_PROBE_STDERR_BYTES = 16 * 1024
+MAX_LOCAL_DRIVER_ERROR_BYTES = 1024
 MAX_LOCAL_DRIVER_LAUNCH_REQUEST_BYTES = 1024 * 1024
 LOCAL_DRIVER_PROBE_TIMEOUT_SECONDS = 15
 MAX_LOCAL_DRIVER_LIST_ITEMS = 256
@@ -65,6 +68,34 @@ _PROBE_RESPONSE_FIELDS = frozenset(
         "permission_modes",
     }
 )
+_ERROR_RESPONSE_FIELDS = frozenset({"schema", "stage", "code"})
+_PROBE_ERROR_CODES = {
+    "version": frozenset({"unavailable", "unsupported"}),
+    "model": frozenset({"unavailable", "unsupported"}),
+    "authentication_billing": frozenset(
+        {"unavailable", "authentication_required", "unsupported"}
+    ),
+    "capabilities": frozenset({"unavailable", "unsupported"}),
+    "permission_mode": frozenset({"unavailable", "unsupported"}),
+}
+_LAUNCH_ERROR_CODES = {
+    "launch": frozenset(
+        {
+            "authentication_drift",
+            "provider_rejection",
+            "output_policy_rejection",
+            "runtime_configuration",
+            "unknown_failure",
+        }
+    )
+}
+_CANONICAL_LAUNCH_ERROR_CLASSES = {
+    "authentication_drift": "AuthenticationDrift",
+    "provider_rejection": "ProviderRejection",
+    "output_policy_rejection": "OutputPolicyRejection",
+    "runtime_configuration": "RuntimeConfiguration",
+    "unknown_failure": "UnknownFailure",
+}
 
 
 class LocalRuntimeDriverError(ConfigError):
@@ -100,6 +131,7 @@ def project_local_runtime_driver(
     """Load the one local driver explicitly selected and pinned by ``profile``."""
 
     manifest = load_project_local_manifest(profile, project_root=project_root)
+    content_privacy_class = "project_private"
 
     def preflight(
         profile: RuntimeProfile,
@@ -129,6 +161,7 @@ def project_local_runtime_driver(
             manifest=manifest,
             binary_path=binary_path,
             context=context,
+            content_privacy_class=content_privacy_class,
         )
 
     return RuntimeAdapterDriver(
@@ -136,6 +169,7 @@ def project_local_runtime_driver(
         providers=frozenset({manifest.provider}),
         preflight=preflight,
         factory=factory,
+        content_privacy_class=content_privacy_class,
         ownership=LOCAL_RUNTIME_DRIVER_SOURCE,
         lifecycle_modes=frozenset({("none", False, False, "process")}),
     )
@@ -330,7 +364,16 @@ class LocalOneShotRuntimeAdapter(AgentRuntimeAdapter):
             )
             result = launch_process(launch_spec)
             if result.status != "completed" or result.exit_code != 0:
-                return replace(result, stdout="", stderr="")
+                metadata = result.metadata
+                if result.status == "failed" and result.exit_code not in {None, 0}:
+                    diagnostic = _parse_driver_error(result.stdout, operation="launch")
+                    if diagnostic is not None:
+                        _stage, code = diagnostic
+                        metadata = {
+                            **metadata,
+                            "failure_code": _CANONICAL_LAUNCH_ERROR_CLASSES[code],
+                        }
+                return replace(result, stdout="", stderr="", metadata=metadata)
             return replace(result, stderr="")
 
     def _launch_request(self, request: AgentRunRequest) -> str:
@@ -358,15 +401,16 @@ def _build_local_runtime_adapter(
     manifest: LocalRuntimeDriverManifest,
     binary_path: Path,
     context: RuntimeDriverContext,
+    content_privacy_class: str,
 ) -> AgentRuntimeAdapter:
     return LocalOneShotRuntimeAdapter(
         AdapterSpec(
             name=profile.name,
             domain="agent_runtime",
-            privacy_class="project_private",
+            privacy_class=content_privacy_class,
             options={
                 "binary": str(binary_path),
-                "version": profile.version,
+                "version": context.observed_version or profile.version,
                 "model": profile.model,
                 "participant": profile.target,
                 "provider": profile.provider,
@@ -405,7 +449,7 @@ def _local_driver_preflight(
     request = {
         "schema": LOCAL_DRIVER_PROBE_REQUEST_SCHEMA,
         "provider_binary": str(binary_path),
-        "configured_version": profile.version,
+        "configured_version": profile.version or profile.minimum_version,
         "configured_model": profile.model,
         "authentication_mode": profile.authentication_mode,
         "billing_mode": profile.billing_mode,
@@ -426,6 +470,10 @@ def _local_driver_preflight(
             stderr_limit=MAX_LOCAL_DRIVER_PROBE_STDERR_BYTES,
         )
     if result.status != "completed" or result.returncode != 0:
+        if result.status == "completed" and result.returncode not in {None, 0}:
+            diagnostic = _parse_driver_error(result.stdout, operation="probe")
+            if diagnostic is not None:
+                return _diagnostic_probe_checks(*diagnostic)
         return _failed_probe_checks(result.status)
     try:
         response = json.loads(result.stdout.decode("utf-8"), object_pairs_hook=_unique_object)
@@ -433,7 +481,7 @@ def _local_driver_preflight(
     except (UnicodeDecodeError, json.JSONDecodeError, LocalRuntimeDriverError):
         return _failed_probe_checks("response_invalid")
     assert isinstance(response, dict)
-    version_ok = response["version"] == profile.version
+    version_check = runtime_version_check(profile, response["version"])
     model_ok = profile.model in response["models"]
     authentication_ok = (
         response["authentication_mode"] == profile.authentication_mode
@@ -442,7 +490,7 @@ def _local_driver_preflight(
     capabilities_ok = set(profile.required_capabilities).issubset(response["capabilities"])
     permission_ok = profile.permission_mode in response["permission_modes"]
     return [
-        RuntimePreflightCheck("version", version_ok, _proof_detail("version", version_ok)),
+        version_check,
         RuntimePreflightCheck("model", model_ok, _proof_detail("model", model_ok)),
         RuntimePreflightCheck(
             "authentication_billing",
@@ -498,6 +546,65 @@ def _failed_probe_checks(reason: str) -> list[RuntimePreflightCheck]:
             "permission_mode",
         )
     ]
+
+
+def _diagnostic_probe_checks(stage: str, code: str) -> list[RuntimePreflightCheck]:
+    marker = f"{stage}/{code}"
+    failure_detail = f"project-local driver proof failed ({marker})"
+    if code == "authentication_required":
+        failure_detail += "; authenticate the configured provider runtime, then retry"
+    checks = []
+    for name in (
+        "version",
+        "model",
+        "authentication_billing",
+        "capabilities",
+        "effective_capabilities",
+        "permission_mode",
+    ):
+        evaluated = name == stage
+        checks.append(
+            RuntimePreflightCheck(
+                name,
+                False,
+                failure_detail if evaluated else f"proof unavailable after {marker}",
+                evaluated=evaluated,
+            )
+        )
+    return checks
+
+
+def _parse_driver_error(
+    stdout: bytes | str,
+    *,
+    operation: str,
+) -> tuple[str, str] | None:
+    try:
+        encoded = stdout if isinstance(stdout, bytes) else stdout.encode("utf-8")
+        if len(encoded) > MAX_LOCAL_DRIVER_ERROR_BYTES:
+            return None
+        text = encoded.decode("utf-8")
+        value = json.loads(text, object_pairs_hook=_unique_object)
+    except (
+        UnicodeDecodeError,
+        UnicodeEncodeError,
+        json.JSONDecodeError,
+        LocalRuntimeDriverError,
+        RecursionError,
+    ):
+        return None
+    if not isinstance(value, dict) or set(value) != set(_ERROR_RESPONSE_FIELDS):
+        return None
+    if value.get("schema") != LOCAL_DRIVER_ERROR_SCHEMA:
+        return None
+    stage = value.get("stage")
+    code = value.get("code")
+    if not isinstance(stage, str) or not isinstance(code, str):
+        return None
+    allowed = _PROBE_ERROR_CODES if operation == "probe" else _LAUNCH_ERROR_CODES
+    if code not in allowed.get(stage, frozenset()):
+        return None
+    return stage, code
 
 
 def _proof_detail(label: str, passed: bool) -> str:

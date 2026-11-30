@@ -32,16 +32,27 @@ state from agent chats or operate the CLI.
 
 ### What you see in the Workbench
 
+Start with **Needs You** for “What needs my attention?” It is also the only
+surface that highlights current cards added since the last explicit review
+boundary. Use **Monitor** under Work for current or recoverable agent execution;
+the remaining records stay available in the grouped sidebar without competing
+for the first screen.
+
 | View | What you can see and do | Why it matters |
 |---|---|---|
-| Repository selector and health | Choose the active repository and see the local server and agent-contract status. | Keeps every action in the intended project and makes a broken or stale setup visible. |
-| Dashboard | See open requests and feedback, urgent and pending-user work, progress totals, priority and lane breakdowns, recent backlog activity, and a collapsible guide to every Workbench view. | Gives you an immediate answer to “What needs my attention?” and a one-click path to the right workflow without asking an agent to reconstruct it. |
-| Backlog | Search and filter work by status, lane, priority, owner, type, scope, or origin, and update its status, lane, or priority. | Provides one current, human-readable work queue across agents. |
-| Decisions | Filter the full-width decision list, read rendered Context and Decision content below the selected row, compare any available canonical versions, and approve or reject the exact proposal revision with a note. | Shows what the human actually authorized and what they are deciding now, while preserving the hashes, code scope, checks, and canonical record needed for verification and enforcement. |
-| Verify / Feedback | Record an observation, severity, target, references, and screenshots, then submit it as a durable REQ addressed to one or more agents. | Creates attributable, trackable work instead of a comment that disappears in chat. Relay its ID to an agent so it can retrieve and process the feedback, respond on the same thread, and create or link backlog items when follow-up work is needed. |
-| Messages | Search requests and responses by status, kind, origin, participant, or text; inspect a thread; close or reopen a request with a reason; and continue a managed result in Dispatch. | Preserves assignments, handoffs, outcomes, and the context needed by the next human or agent. |
-| Dispatch | Search managed work by human-facing request title, launch or retry it with a plainly described runtime profile, continue from a completed result as a linked request, and inspect audit IDs or assurance only when needed. | Keeps durable delegation and review evidence portable across agents, models, and harnesses without making policy, request, run, or profile IDs the primary navigation. |
-| Kanban | See backlog items grouped by lane and move them between lanes. | Makes flow, ownership, and bottlenecks easy to scan. |
+| Repository selector and health | Choose the active repository and see one compact connection state. Server recovery and project/agent details stay collapsed while healthy and open automatically when recovery is required. | Keeps every action in the intended project and makes a broken or stale setup visible without placing plumbing ahead of the work. |
+| Library | Read safely rendered Markdown or raw text; search bounded title, path, content, project, collection, and tag metadata; organize documents into several logical projects without moving the source; and review non-applying agent suggestions. Refresh registered-project roots, or explicitly authorize and later revoke a chosen folder or the entire home folder. External-root agent search is a separate human-confirmed permission and is off by default. | Keeps cross-project documents readable and findable under one visible, reversible machine-local authority without making Agent Ops a dependency or writing document content into canonical project history. Exact document routes use opaque IDs rather than arbitrary path queries, and distinct changed, missing, revoked, oversized, and unsupported states remain visible. |
+| Needs You | See a bounded, filterable queue that defaults to This project, with Registered projects available as an explicit broader scope. It contains canonical **Direct asks**, explicitly pending-user backlog, genuinely unanswered human-addressed requests, current non-imported proposed decisions, and unresolved failed dispatches initiated by that human. New-since-review cards are highlighted and a compact digest summarizes the explicit boundary. Every card names its primary next action and opens the exact record at its action panel. Ordinary open or in-progress work stays in Backlog, Board, and Monitor; legacy imported proposals stay in Decisions import triage. **Attention** is the A0-A4 ordering shown on these items, not a second destination. | Gives the human one place to understand what is needed now and what is newly waiting, without changing canonical priority or treating a page view as proof of review. Agent-originated failures remain in Dispatch unless an agent creates an explicit direct ask. |
+| Backlog | Start with active work, open Done or All records explicitly, search and filter by status, lane, priority, owner, type, scope, or origin, and update status, lane, or priority. | Provides one current, human-readable work queue across agents without making terminal history the default reading load. |
+| Decisions & rulings | Filter human-governed decisions and visibly distinct agent rulings in one list. Decision ownership is separate from who raised it: attributed proposals show the public agent-instance handle and role, while legacy or human-authored events explicitly say when no session was recorded. Review filtered proposals sequentially with the exact comparison first, verification freshness, and Approve, Correct, Reject, or Skip controls; optionally prepare an independent agent review bound to the exact revision. Every approval remains a separate direct-human action. Inspect, acknowledge, challenge, or promote a bounded agent judgment without mistaking it for approval. | Shows what the human actually authorized separately from what an agent concluded, while preserving authorship, assumptions, authority, revision history, scope, checks, and evidence. |
+| Monitor (Work) | Filter public agent handles by managed running, addressable idle, stale lease, failed, indeterminate, externally managed, or historical state; inspect exact dispatches and open linked backlog work. | Shows what Agent Mesh can currently observe AI agents doing and what may need recovery, without presenting it as human work or claiming provider presence, retained context, receipt, attention, authority, or reliability. |
+| Current Rules (More) | Inspect the concise, path-, work-, lane-, or decision-scoped rules Agent Mesh supplies to agents from exact approved decision revisions, with Proposed rules visibly non-enforcing. | Gives humans a transparent, read-only view of agent context without creating a second source of authority or copying every invariant into every prompt. |
+| Handoffs (More) | Inspect, copy, or deliberately prepare a bounded packet containing the objective, verified boundary, stop line, assumptions, risks, and next safe action for a work lane. | Lets a human oversee provider-neutral continuity while agents normally read and write the same packets through the CLI or a supported integration. |
+| Verify / Feedback | Record one observation, optionally paste or attach a PNG/JPEG screenshot or short MOV, choose a recipient, and submit it as a durable REQ. Add title, severity, target, and references only when useful. | Creates attributable, trackable work instead of a comment that disappears in chat. Submit feedback does not start an agent run. An explicit Submit and dispatch choice creates the REQ first and then uses the visibly selected enabled run setup. The staged receipt can open the request or dispatch, retry a failed dispatch within its frozen limit, or copy a prompt. The chosen agent can respond on the same thread and link follow-up work. |
+| Messages | Start with active threads and their request/response records, open Archive or All records explicitly, search by status, lifecycle, response-review state, origin, participant, or text, and act from an exact thread. | Keeps genuinely unanswered work separate from responded-open history. A human reply appends a canonical RES but does not close the request. A prepared dispatch is not a reply and starts nothing until the user chooses the agent and run setup and presses Start AI work. The bounded review queue refreshes from canonical events, and legacy threads remain visible until a human acts. |
+| Dispatch (Work) | Search managed work by human-facing request title, launch or retry it with a plainly described runtime profile, continue from a completed result as a linked request, and inspect audit IDs or assurance only when needed. | Keeps durable delegation and review evidence portable across agents, models, and harnesses without making policy, request, run, or profile IDs the primary navigation. |
+| Board (Work) | Start with active backlog grouped by lane, move work between lanes, and open Done / Archive or All records when history is useful. Terminal status spellings are grouped under the display label Done without rewriting canonical values. | Makes current flow, ownership, and bottlenecks easy to scan without a wall of completed cards. |
+| Settings | Configure appearance, density, Needs You recipients and curator behavior, Library access, and inspect service/project health from one destination. | Keeps configuration out of the human's daily oversight and record-review paths while preserving project-specific authority boundaries. |
 
 ### Human control and privacy
 
@@ -55,12 +66,26 @@ state from agent chats or operate the CLI.
   [privacy lifecycle contract](docs/privacy-lifecycle.md) distinguishes
   append-only correction, retrieval tombstones, emergency byte removal, and
   privacy-reviewed export without claiming that any of those future mechanisms
-  already exists. Development provenance is tracked by decision `D008` in the
-  full development checkout. Public packages do not include that canonical
-  decision state, and no corresponding command is currently advertised by the
-  CLI.
+  already exists.
 - Uploaded attachments stay local and are not included by the `git-shared`
   allowlist, but their paths can be referenced by feedback records.
+- Document Library grants, scan cursors, extracted eligible text, digests, and
+  metadata live under the private per-user Workbench authority, not in a
+  project's canonical event log. Registered projects are included by default.
+  Chosen-folder and entire-home access require an exact preview and direct-human
+  confirmation. Agent search of an external root is disabled by default and can
+  be enabled or disabled only as a separate, exact-root, direct-human action.
+  Agent suggestions remain pending until a human explicitly saves the proposed
+  organization. Background scans
+  do not follow symlinks or cross devices, omit hidden and sensitive namespaces,
+  and enforce file, text, row, queue, and work bounds disclosed in the bound
+  authorization preview. The default document list omits physical paths and
+  content digests; exact detail and reads revalidate the current indexed file
+  identity and root authority. Markdown is escaped before formatting, remote
+  resources remain inert, and eligible local images require a separate click
+  before an authenticated bounded read. Revocation purges locally indexed
+  content no longer covered by another active root, but cannot delete source
+  files or copies already delivered elsewhere.
 - Decisions require direct human approval. Agents may propose or revise them,
   but cannot approve them on the human's behalf.
 - Memory is project-scoped and deliberately retrieved. Agent Mesh does not
@@ -84,7 +109,13 @@ Behind those views, the durable project record includes:
 - **Backlog work** with descriptions, priorities, lanes, owners, relationships,
   notes, and activity history.
 - **Decisions** with proposals, revisions, lifecycle status, human approval
-  identity and notes, affected paths, required checks, and verification results.
+  identity and notes, affected paths, structured invariants, required checks,
+  and verification results.
+- **Human actions** with one exact recipient and ask, source freshness, labelled
+  assumptions, A0-A4 Attention ordering, direct responses, and linked delegations.
+- **Bounded handoffs** with a named lane, verified-completed claims and evidence,
+  exact stop line, next safe action, assumptions, risks, and freshness against
+  the current project. They resume work without copying a whole chat transcript.
 - **Dispatch and review assurance** with frozen policies, bounded attempts,
   capability receipts, exact response slots and RES outcomes, subject-bound
   review evidence, and typed references to detailed project-owned artifacts.
@@ -124,10 +155,11 @@ dependency.
 
 ## Install and verify
 
-Install or upgrade the published package from PyPI:
+Once v0.5.0 is available on PyPI, install it in the Python environment you will
+use for Agent Mesh.
 
 ```bash
-python -m pip install --upgrade my-agent-mesh
+python -m pip install "my-agent-mesh==0.5.0"
 ```
 
 Confirm that the installed package and both command-line tools are available:
@@ -142,8 +174,9 @@ agent-q --help
 agent-mesh doctor
 ```
 
-These commands inspect the installed PyPI distribution without modifying a
-project repository.
+Both version commands should report `0.5.0`. In a fresh project, run
+`agent-mesh doctor` again after adoption if it reports missing managed
+instructions.
 
 See the [changelog](https://github.com/cbalgeman/agent-mesh/blob/main/CHANGELOG.md)
 for release notes and upgrade instructions.
@@ -165,9 +198,9 @@ workflow. Give your coding agent access to the repository you want to adopt,
 then send this instruction:
 
 ```text
-Adopt Agent Mesh in the target repository. Install or upgrade my-agent-mesh from
-PyPI. Read the AI Agent guide below and the official adoption, configuration,
-privacy, and migration docs at
+Adopt Agent Mesh in the target repository. Install my-agent-mesh==0.5.0 from
+PyPI once available. Read the AI Agent guide below and the official adoption,
+configuration, privacy, and migration docs at
 https://github.com/cbalgeman/agent-mesh/tree/main before changing the target
 repository; ask me only for choices you cannot safely infer, complete the setup,
 and return the Workbench bookmark and verification results. Do not accept
@@ -192,14 +225,43 @@ launches a model.
 - The managed repository contract tells you which records are canonical, when
   to create a REQ or material RES, how to read applicable decisions, and which
   actions remain human-only.
+- `agent-q --help` and each nested `--help` entry describe the available read,
+  recovery, and dispatch flows. `agent-q search <text>` returns a compact
+  current-project digest across messages, backlog, decisions, handoffs,
+  rulings, and human actions; add `--json` for the versioned machine envelope,
+  repeat `--domain` to narrow scope, or use `--mode exact` for whole-field
+  equality. Both row and rendered-byte limits are explicit, with per-domain
+  omission counts. The `documents` domain reports unavailable until a document
+  library is configured; it is never represented as an empty search.
 - `agent-q packet --id <REQ-or-RES-id>` retrieves bounded thread context;
   `agent-q backlog get <BKL-id>` retrieves a work item; and
   `agent-q decisions show <D-id>` retrieves canonical decision metadata,
   status, affected paths, checks, and verification state. Add `--body` when the
   exact integrity-checked Markdown is needed for review; large bodies are
   intentionally opt-in.
+- `agent-q decisions rules --path <repository-relative-path> --json` retrieves
+  concise operative rules from the exact applicable decision revisions. The
+  same read-only projection also supports one decision, linked work item, or
+  lane at a time, and Workbench exposes it under **More** as
+  **Current Rules**. Proposed rules
+  appear only when explicitly requested and are always labelled non-enforcing.
+  See `docs/domains/decision-invariants.md` for activation, pinning, freshness,
+  delivery, and optional generated-Markdown behavior.
+- `agent-q rulings authority <REQ-id> --json` reads the exact optional ruling
+  authority on an open request. `agent-q rulings list` and `agent-q rulings show`
+  return bounded non-governing judgments, assumptions, disposition, authority,
+  and lifecycle. See `docs/domains/agent-rulings.md` for authoring and stop-lines.
+- `agent-q human-actions list --recipient <human> --json` reads the bounded
+  Direct asks shown in Needs You. `agent-q human-actions context` requires an exact linked-work,
+  lane, or source selector and supports a freshness cursor so unchanged context
+  is not repeated. See `docs/domains/human-actions.md` for setup, Attention ordering,
+  response, delegation, and failure boundaries.
+- `agent-mesh handoff write` records an intentional resume boundary;
+  `agent-q handoff read HOF-...` renders at most 3,000 estimated tokens, and
+  `agent-q handoff list` requires an exact lane or linked-work selector. See
+  `docs/domains/handoffs.md` for evidence, freshness, supersession, and privacy.
 - `agent-q refs resolve <ID>... --json` batch-resolves decision, request,
-  response, backlog, and agent-instance references from one verified snapshot.
+  response, backlog, agent-ruling, and agent-instance references from one verified snapshot.
   It returns canonical titles or handles, lifecycle status, revision/body
   hashes where available, bounded canonical fields, explicit record/authority
   semantics, and repository provenance. Terminal backlog items preserve the
@@ -216,8 +278,18 @@ launches a model.
   append, rollback, divergence, store, and contract changes. Optional
   `--report` inputs cannot self-assert installed verification; wheel-available
   `--builtin-mapping claude|codex-hermes|generic-local` fixtures prove schema
-  conformance only.
+  conformance only. The default omits the byte-stable protocol manual; add
+  `--full` only for explicit command discovery.
+  An unbound or inactive AI-agent identity is a visible warning even when
+  canonical retrieval itself is complete. Bind the current public handle before
+  the first write; rejected machine writes return safe binding guidance.
   See the [context delivery contract](docs/context-delivery-contract.md).
+- `agent-q context rehydrate --lane <lane> [--path <path>]` selects one exact
+  current checkpoint and emits only its objective, stop line, applicable
+  in-force rule lines, active ruling and assumption references, unresolved
+  linked human actions, freshness, omissions, and bounded follow-up argv. Exact
+  `--handoff` and `--work` selectors are also supported. It does not include
+  decision bodies, rationale, transcripts, logs, or unrelated history.
 - `agent-q decisions preflight --path <repo-relative-path> --json` returns all
   applicable current decisions from one verified, mutation-free snapshot. It
   labels the bounded context `project_private`, uses human-readable decision IDs
@@ -246,8 +318,10 @@ launches a model.
   that Git cannot discover.
 - `agent-mesh doctor` reports package provenance, adoption health, and historical
   decision migrations. `agent-mesh doctor --context-budget` reports candidate resident bytes and
-  estimated tokens for configured root instruction files and representative
-  decision-digest hook output. Configured `per_prompt_paths` add representative
+  estimated tokens for configured root instruction files, one default compact
+  bootstrap, and representative decision-digest and structured-rule output.
+  It does not claim the aspirational 1,000-token target. Configured
+  `per_prompt_paths` add representative
   repeated-injection files without executing hooks. `--scope registered-projects`
   measures only the explicit machine-local project registry; it never searches
   the home directory.
@@ -333,9 +407,9 @@ agent understand why the comment matters before retrieving the decision,
 request, or work item.
 
 This is a reliable but bounded feature today. Human-readable decision IDs,
-REQ/RES IDs, and backlog IDs resolve through Agent Mesh query commands, and
+REQ/RES IDs, ruling IDs, and backlog IDs resolve through Agent Mesh query commands, and
 `agent-mesh check refs` can scan tracked code and fail on a dangling decision,
-request, response, backlog, or instance reference. Every resolved scan result
+request, response, backlog, ruling, human-action, handoff, or instance reference. Every resolved scan result
 includes its canonical title or public handle and current status; decision
 results also include the full revision hash in JSON and a 12-character revision
 hash prefix in plain text. Use repeated `--file` options or explicit `--stdin`
@@ -395,15 +469,18 @@ confirmation. Complete chat transcripts are never mirrored by default.
 
 ## Manual Quickstart (after install)
 
+Follow [Install and verify](#install-and-verify) first. Use the ID returned by
+`agent-mesh request` in the `packet` command.
+
 ```
-pip install my-agent-mesh
 cd ~/your-project
-agent-mesh init --participants human,agent --default-sender human --default-recipient agent
+agent-mesh init --participants human,agent --human-approvers human --default-sender human --default-recipient agent
 agent-mesh adopt --repo .
 agent-mesh adopt --repo . --check
-agent-mesh request --to agent "Review the auth refactor"
+agent-mesh request --to agent "Review the auth refactor" "Return a material response."
 agent-q list --status open
-agent-q packet --id <REQ-id>
+agent-q requests lifecycle --state waiting_for_response --json
+agent-q packet --id "<REQ-id>"
 agent-mesh workbench --repo .
 ```
 
@@ -443,12 +520,11 @@ current user:
 agent-mesh workbench service install --repo . --open
 ```
 
-The command is idempotent and initially supports `launchd` on macOS,
-`systemd --user` on Linux. D015 ownership activation fails closed on Windows;
-Task Scheduler definition rendering remains conformance-only until a later
-human-approved revision supplies reparse-safe handle traversal, durable
-replacement, and an installed recovery vertical. On supported platforms the
-service starts at sign-in and restarts after a failure. It serves every valid repo in the machine-local Workbench registry, so
+The command is idempotent. It uses `launchd` on macOS and `systemd --user` on
+Linux. Windows can render a Task Scheduler definition. Service activation
+refuses before changing files or invoking Task Scheduler. On supported
+platforms the service starts at sign-in and is configured to restart after a
+failure. It serves every valid repo in the machine-local Workbench registry, so
 adopting another project does not create another background process. After an
 agent installs it, the human can use the stable machine-local bookmark printed
 by the command without opening a terminal. Reinstalling from another project or
@@ -501,7 +577,8 @@ retires the marker. Retry relinquishment after it succeeds; repeating the
 recovery command is a verified no-write success.
 
 The Workbench provides feedback drafting, REQ/RES lookup, backlog/kanban review,
-lightweight backlog updates, frozen dispatch launch/retry and review-assurance
+lightweight backlog updates, a read-only Monitor view of bounded agent activity,
+frozen dispatch launch/retry and review-assurance
 status, changed-path decision applicability with exact Git match explanations,
 and append-only decision creation, revision, direct-human approval, and
 exact-revision rejection. A completed approval becomes `accepted` for the
@@ -517,8 +594,49 @@ the machine-local Workbench registry, and the repository selector can switch
 among every valid registered repo. The browser identifies the selected repo by
 opaque repo ID rather than filesystem path; all feedback, attachments,
 request-status changes, backlog updates, and decision reads/writes are resolved
-against that repo on the server. A repository Markdown decision log is not a
-second write surface: when one is needed for compatibility, it must be generated
+against that repo on the server. Workbench routes retain the selected repository,
+view, bounded filters and sort order, exact record, and supported detail mode in
+browser history without retaining an access token. Agents can emit the same
+validated route contract through the CLI, for example:
+
+```bash
+agent-mesh workbench link --repo . --view decisions \
+  --record-type decision --record D022 --detail review
+```
+
+Use `--repo-id` only for an already registered logical project and `--base` only
+for an existing private bookmark path or loopback HTTP Workbench. A malformed,
+missing, or unauthorized target remains visibly unopened.
+
+Request lifecycle is derived from the append-only event sequence. A request is
+exactly one of `waiting_for_response`, `response_recorded`, or `closed`; reopening
+starts a new response boundary, so an older response cannot make the reopened
+request look answered. Response-review actions are explicit human events. A
+future snooze is hidden from the default review queue until it expires, while
+the canonical history remains unchanged. The read-only bounded query is
+`agent-q requests lifecycle`; it does not call a model or mutate the projection.
+
+The Workbench **Needs You** view is another read-only projection. It labels each
+card by its exact source and primary next action, opens the exact record at its
+action panel, and preserves **Direct asks** as the D019 human-action source.
+Source, Attention code, blocker, project, recipient, and age
+filters change display selection, never canonical priority or lifecycle. The
+default returns six cards with an explicit **Show all** bound of 100. Hidden,
+omitted, snoozed, stale-reference, excluded-project, and unavailable-project
+counts remain visible.
+Legacy imported proposal candidates are counted separately and remain available
+in Decisions import triage instead of inflating the current Needs You total.
+
+**Since last reviewed** uses a private browser-local cursor containing the exact
+store identity, event sequence, and tail hash for each reviewed project. Opening
+or refreshing the page does not advance it. Only **Mark reviewed** does. A store
+replacement, rollback, divergent history, removed project, corrupt cursor, or
+unavailable repository is shown explicitly; incomplete reads cannot be marked
+reviewed. This cursor is display state, not a canonical event, receipt, or claim
+that the underlying work was completed.
+
+A repository Markdown decision log is not a second write surface: when one is
+needed for compatibility, it must be generated
 from Agent Mesh and treated as read-only. `agent-mesh adopt --repo . --check`
 also reports common writable decision-register instructions, including
 `DECISIONS.md` and decision/ADR documents under `docs/`. The bookmark is static,
@@ -560,24 +678,13 @@ runner adopts only the single named socket matching its configured host and
 port. That lets the bookmark's bounded health polling act as an on-demand
 relaunch signal after exit `75`; a wrong socket name, count, type, or endpoint
 fails closed. Existing launchd installations need `service repair` or
-`service install` to receive the socket-activated definition. The Windows Task
-Scheduler renderer emits a retry count within
-its valid `1..255` schema range, but D015 lifecycle mutations reject Windows
-before writing a definition or invoking the supervisor. Rendering definitions
-does not prove an installed supervisor works. Current evidence is deliberately
-platform-specific:
-
-| Platform | Endpoint and runner evidence | Installed-supervisor relaunch |
-|---|---|---|
-| macOS | Two controlled live source-drift requests returned `202` and each old runner exited `75`. | Verified on 2026-09-01: launchd retained the named listener, started a replacement, rotated the private bookmark token, and authenticated health returned ready. |
-| Linux | Not exercised in the release environment. | Unverified. |
-| Windows | Definition rendering uses schema-valid retry count `3`; D015 activation is intentionally unsupported and fails closed. | Deferred by D015. |
+`service install` to receive the socket-activated definition. Installed
+supervisor recovery after exit `75` was verified on macOS. Recovery on Linux
+remains unverified.
 
 Supervisor policy, rate limits, or a broken installation can still prevent a
 relaunch. Use the visible status, start, restart, and install commands when the
-bounded browser recovery reports unavailable. Windows relaunch remains unverified,
-and activation remains unavailable until its deferred native safety and
-installed-service vertical is approved and succeeds.
+bounded browser recovery reports unavailable.
 
 Agents may inspect and add machine-local registrations without human
 intervention:
@@ -609,7 +716,11 @@ agent-mesh backlog refer <SOURCE-BKL-ID> --to target-project \
 ```
 
 The preview explains the source and target boundary, duplicate handling, and
-what the human must do when the caller lacks target-repository write scope.
+what the human must do when the caller lacks target-repository write scope. Run
+the referral from the source repository; a direct target `backlog create` under
+the source identity is not the cross-repository workflow. Bound source sessions
+also require the target-side public-handle mapping documented in
+`docs/agent-instances.md`.
 
 ## Configuration
 
@@ -631,3 +742,15 @@ For first-time setup in a real repository, start with `docs/adoption.md`. It is
 written for the coding agent: it tells the agent how to inspect the target repo,
 ask only for missing project-local input, initialize `.agent-mesh/`, verify the
 chain, start the Workbench, and give the human a bookmarkable Workbench path.
+
+## Portable distribution support
+
+The portable distribution supports the stdlib-only Agent Mesh core on CPython
+3.11 and later, including Attention, document evidence, and the existing Library
+interface. Its optional MCP integration requires the `mcp` extra.
+
+This distribution does not include or build a native SQLite helper. When the
+selected Library count requires that helper, it returns an explicit incomplete
+result, not zero or an unverified fallback. Attention and unrelated routes remain
+available. Native Library count admission is disabled in this portable build;
+adding a file at runtime does not enable it. No helper is built on request.

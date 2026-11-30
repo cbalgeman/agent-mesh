@@ -7,13 +7,21 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import threading
+import time
 import warnings
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from agent_mesh.core.agent_rulings import (
+    AGENT_RULING_EVENT_KINDS,
+    AgentRulingSchemaError,
+    normalize_request_ruling_scope,
+    validate_agent_ruling_event,
+)
 from agent_mesh.core.agent_instances import (
     INSTANCE_EVENT_KINDS,
     INSTANCE_ID_RE,
@@ -22,10 +30,52 @@ from agent_mesh.core.agent_instances import (
     selected_agent_instance,
     validate_actor_shadow,
 )
+from agent_mesh.core.agent_notifications import (
+    AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS,
+    AgentNotificationError,
+    validate_agent_outcome_notification_receipt_event,
+)
+from agent_mesh.core.backlog_attention import (
+    BacklogAttentionError,
+    derive_active_backlog_attention_provenance,
+    validate_backlog_attention_admission,
+)
+from agent_mesh.core.backlog_tracking import (
+    BACKLOG_TRACKING_EVENT_KIND,
+    BACKLOG_TRACKING_V2_WRITER_DISABLED,
+    BACKLOG_TRACKING_WRITER_ENABLED,
+    BacklogTrackingAppendReceipt,
+    BacklogTrackingError,
+    consume_backlog_tracking_append_receipt,
+    discard_backlog_tracking_append_receipt,
+    normalize_backlog_tracking_payload,
+    reduce_backlog_tracking,
+)
+from agent_mesh.core.backlog_referrals_v2 import (
+    BACKLOG_REFERRAL_V2_EVENT_KINDS,
+    BacklogReferralAppendReceipt,
+    BacklogReferralV2Error,
+    SOURCE_INTENT_EVENT_KIND,
+    TARGET_LINK_EVENT_KIND,
+    consume_backlog_referral_append_receipt,
+    discard_backlog_referral_append_receipt,
+    validate_referral_event_payload,
+    parse_source_intent,
+)
 from agent_mesh.core.dispatch_schema import (
     DISPATCH_EVENT_KINDS,
     DispatchSchemaError,
     validate_dispatch_payload,
+)
+from agent_mesh.core.decision_schema import DECISION_V8_CONTRACT_DISCRIMINATOR
+from agent_mesh.core.external_native_attribution import (
+    EXTERNAL_NATIVE_ATTRIBUTION_EVENT_KINDS,
+)
+from agent_mesh.core import external_native_attribution as external_attribution
+from agent_mesh.core.external_native_attribution_authority import (
+    ExternalNativeAttributionAppendReceipt,
+    consume_external_native_attribution_append_receipt,
+    discard_external_native_attribution_append_receipt,
 )
 from agent_mesh.core.hashing import SENTINEL_PREV_HASH, canonical_json, hash_event_line
 from agent_mesh.core.human_authority import (
@@ -33,8 +83,25 @@ from agent_mesh.core.human_authority import (
     has_persisted_direct_human_authority,
     is_direct_human_control_event,
 )
+from agent_mesh.core.human_actions import (
+    HUMAN_ACTION_DELEGATION_SCHEMA,
+    HUMAN_ACTION_EVENT_KINDS,
+    HumanActionSchemaError,
+    normalize_human_action_delegation,
+    human_action_reference_freshness,
+    validate_backlog_sourced_action_readiness,
+    validate_human_action_event,
+)
+from agent_mesh.core.human_action_writer import HumanActionWriterError
+from agent_mesh.core.handoff import (
+    HANDOFF_EVENT_KINDS,
+    HandoffSchemaError,
+    validate_handoff_artifacts,
+    validate_handoff_event,
+)
 from agent_mesh.core.ids import new_ulid
 from agent_mesh.core.provenance import ProvenanceValidationError, validate_event_provenance
+from agent_mesh.core.recovery import _WORKBENCH_WRITE_ADMISSION as _WORKBENCH_WRITE_ADMISSION
 from agent_mesh.core.workflow_origin import (
     WorkflowOriginValidationError,
     validate_event_workflow_origin,
@@ -46,12 +113,16 @@ DEPRECATED_ENV_ALIASES = {
     FAULT_ENV_VAR: "AGENT_MAIL_FAULT_AFTER",
     ALLOW_NOOP_REPLAY_ENV_VAR: "AGENT_MAIL_ALLOW_NOOP_REPLAY",
 }
-_TAIL_READ_BUFFER = 64 * 1024  # 64 KiB — enough for any single event line in v1
+_TAIL_READ_BUFFER = 64 * 1024
 _DECISION_RECEIPT_LIMIT = 64
 _DECISION_RECEIPT_LOCK = threading.Lock()
 _CAPABILITY_RECEIPT_LIMIT = 64
 _CAPABILITY_RECEIPT_LOCK = threading.Lock()
 _WORKBENCH_INVOCATION_ENV = "AGENT_MESH_WORKBENCH_INVOCATION"
+MAX_READER_MAIL_SCHEMA_VERSION = 9
+DECISION_V8_WRITER_DISABLED = "DECISION_V8_WRITER_DISABLED"
+GOVERNING_EXECUTION_WRITER_DISABLED = "GOVERNING_EXECUTION_WRITER_DISABLED"
+MCP_DISPATCH_PARENT_WRITER_DISABLED = "MCP_DISPATCH_PARENT_WRITER_DISABLED"
 # A Workbench-launched CLI receives this one process capability at exec. Consume
 # it during module bootstrap so probes, drivers, and provider grandchildren
 # cannot inherit it from the ambient environment.
@@ -60,6 +131,39 @@ _WORKBENCH_INVOCATION = os.environ.pop(_WORKBENCH_INVOCATION_ENV, "")
 
 class EventProtocolError(RuntimeError):
     """Raised when an event cannot be safely appended."""
+
+
+def require_supported_mail_schema(record: dict[str, Any]) -> None:
+    """Reject explicitly versioned mail that this reader cannot safely project."""
+
+    payload = record.get("payload")
+    if record.get("kind") == "human_action_maintenance_writer_capability_changed":
+        raise EventProtocolError("unsupported maintenance capability contract")
+    if (record.get("kind") == "human_action_configuration_revised"
+            and isinstance(payload, dict)
+            and payload.get("schema") == "agent-mesh.human-action-config.v2"):
+        raise EventProtocolError("unsupported maintenance grant configuration")
+    if (record.get("kind") in {"human_action_maintain_revised", "human_action_maintain_withdrawn"}
+            and (not isinstance(payload, dict)
+                 or payload.get("schema") != "agent-mesh.human-action-maintenance.v2"
+                 or payload.get("mail_schema_version") != 9)):
+        raise EventProtocolError("unsupported maintenance event contract")
+    if not isinstance(payload, dict) or "mail_schema_version" not in payload:
+        return
+    version = payload["mail_schema_version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version < 1
+        or version > MAX_READER_MAIL_SCHEMA_VERSION
+        or (version == 7 and record.get("kind") != "mcp_dispatch_operation_admitted")
+        or version == 8  # Unshipped grant-based maintenance never inherits role authority.
+        or (version == 9 and not (
+            record.get("kind") in {"human_action_maintain_revised", "human_action_maintain_withdrawn"}
+            and payload.get("schema") == "agent-mesh.human-action-maintenance.v2"
+        ))
+    ):
+        raise EventProtocolError(f"unsupported mail schema_version={version}")
 
 
 @dataclass(frozen=True)
@@ -171,9 +275,17 @@ def append_event(
     *,
     _decision_receipt: _DecisionAppendReceipt | None = None,
     _capability_receipt: _CapabilityAppendReceipt | None = None,
+    _backlog_tracking_receipt: BacklogTrackingAppendReceipt | None = None,
+    _backlog_referral_receipt: BacklogReferralAppendReceipt | None = None,
+    _external_attribution_receipt: ExternalNativeAttributionAppendReceipt | None = None,
     _lock_handle: Any = None,
     _workbench_ownership_checked: bool = False,
     _workbench_append_authorizer: Callable[[], None] | None = None,
+    _writer_guarded: bool = False,
+    _writer_guard_receipt: object | None = None,
+    _writer_capability_receipt: object | None = None,
+    _maintenance_writer_guard_receipt: object | None = None,
+    _evidence_intake_authority: object | None = None,
 ) -> AppendResult:
     """Append one event with the durable intent/commit journal protocol.
 
@@ -182,6 +294,41 @@ def append_event(
     Prepared decision and capability receipts may only be used under that same
     continuously-held lock.
     """
+    require_supported_mail_schema({"kind": event.kind, "payload": event.payload})
+    if (event.kind == "mcp_dispatch_operation_admitted"
+            or event.payload.get("mail_schema_version") == 7):
+        raise EventProtocolError(
+            f"{MCP_DISPATCH_PARENT_WRITER_DISABLED}: schema 7 is reader-only"
+        )
+    if (
+        event.kind.startswith("decision_")
+        and event.payload.get("decision_contract_version") == DECISION_V8_CONTRACT_DISCRIMINATOR
+    ):
+        raise EventProtocolError(
+            f"{DECISION_V8_WRITER_DISABLED}: this release reads V8 but does not author it"
+        )
+    if event.kind == BACKLOG_TRACKING_EVENT_KIND and not BACKLOG_TRACKING_WRITER_ENABLED:
+        raise EventProtocolError(
+            f"{BACKLOG_TRACKING_V2_WRITER_DISABLED}: this reader-only release accepts "
+            "schema 5 but does not author tracking events; verify every installed reader "
+            "before enabling the writer"
+        )
+    governing_host = event.payload.get("governing_host")
+    if (event.kind in EXTERNAL_NATIVE_ATTRIBUTION_EVENT_KINDS
+            and not external_attribution.EXTERNAL_NATIVE_ATTRIBUTION_WRITER_ENABLED):
+        raise EventProtocolError(
+            "EXTERNAL_NATIVE_ATTRIBUTION_WRITER_DISABLED: reader-only release; "
+            "verified ingress authority and separate activation are required"
+        )
+    if event.kind in EXTERNAL_NATIVE_ATTRIBUTION_EVENT_KINDS and _external_attribution_receipt is None:
+        raise EventProtocolError("EXTERNAL_NATIVE_ATTRIBUTION_APPEND_AUTHORITY_REQUIRED")
+    if event.payload.get("mail_schema_version") == 6 or (
+        isinstance(governing_host, dict) and "execution_contract" in governing_host
+    ):
+        raise EventProtocolError(
+            f"{GOVERNING_EXECUTION_WRITER_DISABLED}: schema 6 is reader-only; "
+            "installed-reader verification and separate activation are required"
+        )
     if not _workbench_ownership_checked:
         from agent_mesh.workbench_service import (
             WorkbenchOwnershipError,
@@ -204,9 +351,17 @@ def append_event(
                         lock_acquired=lock_acquired,
                         _decision_receipt=_decision_receipt,
                         _capability_receipt=_capability_receipt,
+                        _backlog_tracking_receipt=_backlog_tracking_receipt,
+                        _backlog_referral_receipt=_backlog_referral_receipt,
+                        _external_attribution_receipt=_external_attribution_receipt,
                         _lock_handle=_lock_handle,
                         _workbench_ownership_checked=True,
                         _workbench_append_authorizer=authorize_append,
+                        _writer_guarded=_writer_guarded,
+                        _writer_guard_receipt=_writer_guard_receipt,
+                        _writer_capability_receipt=_writer_capability_receipt,
+                        _maintenance_writer_guard_receipt=_maintenance_writer_guard_receipt,
+                        _evidence_intake_authority=_evidence_intake_authority,
                     )
             except WorkbenchOwnershipError as exc:
                 raise EventProtocolError(str(exc)) from exc
@@ -231,12 +386,104 @@ def append_event(
         validate_dispatch_payload(event.kind, event.payload)
     except DispatchSchemaError as exc:
         raise EventProtocolError(str(exc)) from exc
+    try:
+        payload = dict(event.payload)
+        if event.kind == BACKLOG_TRACKING_EVENT_KIND:
+            payload = normalize_backlog_tracking_payload(payload)
+        if event.kind in BACKLOG_REFERRAL_V2_EVENT_KINDS:
+            from agent_mesh.config import config_from_agent_dir
+
+            event_config = config_from_agent_dir(Path(events_path).parent)
+            payload = validate_referral_event_payload(
+                event.kind,
+                payload,
+                event_actor=event.actor,
+                actor_instance_id=event.actor_instance_id,
+                entity_id=event.entity_id,
+                receiving_store_id=event_config.store_id,
+            )
+        if event.kind == "req_created" and payload.get("ruling_scope") is not None:
+            payload["ruling_scope"] = normalize_request_ruling_scope(payload["ruling_scope"])
+        if event.kind == "req_created" and payload.get("human_action_delegation") is not None:
+            payload["human_action_delegation"] = normalize_human_action_delegation(
+                payload["human_action_delegation"]
+            )
+        normalized_ruling = validate_agent_ruling_event(
+            event.kind,
+            payload,
+            ruling_id=event.entity_id,
+        )
+        if normalized_ruling is not None:
+            payload = normalized_ruling
+        normalized_human_action = validate_human_action_event(
+            event.kind,
+            payload,
+            action_id=event.entity_id,
+        )
+        if normalized_human_action is not None:
+            payload = normalized_human_action
+            if event.kind in {"human_action_created", "human_action_revised"}:
+                validate_backlog_sourced_action_readiness(payload)
+        if event.kind == "human_action_writer_capability_changed":
+            from agent_mesh.core.human_action_writer import normalize_writer_capability_payload
+            payload = normalize_writer_capability_payload(payload)
+        normalized_handoff = validate_handoff_event(
+            event.kind,
+            payload,
+            handoff_id=event.entity_id,
+        )
+        if normalized_handoff is not None:
+            payload = normalized_handoff
+        normalized_notification = validate_agent_outcome_notification_receipt_event(
+            event.kind,
+            payload,
+            receipt_id=event.entity_id,
+        )
+        if normalized_notification is not None:
+            payload = normalized_notification
+        event = replace(event, payload=payload)
+    except (
+        AgentNotificationError,
+        AgentRulingSchemaError,
+        HumanActionSchemaError,
+        HandoffSchemaError,
+        BacklogTrackingError,
+        BacklogReferralV2Error,
+        HumanActionWriterError,
+    ) as exc:
+        raise EventProtocolError(str(exc)) from exc
 
     path = Path(events_path)
     journal_dir = path.parent
 
+    from agent_mesh.core.human_action_writer import requires_writer_capability
+    if not lock_acquired and requires_writer_capability(event.kind, event.payload) and _writer_guard_receipt is None:
+        from agent_mesh.config import config_from_agent_dir
+        from agent_mesh.core.human_action_writer import writer_event_append_guard
+        with writer_event_append_guard(
+            config_from_agent_dir(journal_dir), event.kind, event.payload
+        ) as writer_receipt:
+            return append_event(
+                path, event, lock_acquired=False,
+                _backlog_tracking_receipt=_backlog_tracking_receipt,
+                _backlog_referral_receipt=_backlog_referral_receipt,
+                _external_attribution_receipt=_external_attribution_receipt,
+                _workbench_ownership_checked=_workbench_ownership_checked,
+                _workbench_append_authorizer=_workbench_append_authorizer,
+                _writer_guard_receipt=writer_receipt,
+                _evidence_intake_authority=_evidence_intake_authority,
+            )
+
     if not lock_acquired:
-        if _decision_receipt is not None or _capability_receipt is not None:
+        if (
+            _decision_receipt is not None
+            or _capability_receipt is not None
+            or _backlog_tracking_receipt is not None
+            or _backlog_referral_receipt is not None
+            or _external_attribution_receipt is not None
+            or _writer_capability_receipt is not None
+            or _maintenance_writer_guard_receipt is not None
+        ):
             raise EventProtocolError("append authority requires the caller-held mesh lock")
         from agent_mesh.core.lock import acquire
 
@@ -247,8 +494,16 @@ def append_event(
                 path,
                 event,
                 lock_acquired=True,
+                _backlog_tracking_receipt=_backlog_tracking_receipt,
+                _backlog_referral_receipt=_backlog_referral_receipt,
+                _external_attribution_receipt=_external_attribution_receipt,
                 _workbench_ownership_checked=_workbench_ownership_checked,
                 _workbench_append_authorizer=_workbench_append_authorizer,
+                _writer_guarded=_writer_guarded,
+                _writer_guard_receipt=_writer_guard_receipt,
+                _writer_capability_receipt=_writer_capability_receipt,
+                _maintenance_writer_guard_receipt=_maintenance_writer_guard_receipt,
+                _evidence_intake_authority=_evidence_intake_authority,
             )
         finally:
             last_event_seq = None
@@ -257,34 +512,133 @@ def append_event(
             lock_handle.release(last_event_seq=last_event_seq)
         return replace(result, queue_depth=lock_handle.queue_depth)
 
+    fixture_guarded = False
+    if requires_writer_capability(event.kind, event.payload):
+        from agent_mesh.core.human_action_writer import (
+            validate_writer_guard, _validate_disposable_writer_fixture_guard,
+        )
+        normal_guarded = validate_writer_guard(
+            _writer_guard_receipt, path, event.kind, event.payload,
+        )
+        if not normal_guarded:
+            fixture_guarded = _validate_disposable_writer_fixture_guard(
+                _writer_guard_receipt, _lock_handle, path, event,
+            )
+        if not fixture_guarded and not normal_guarded:
+            from agent_mesh.config import config_from_agent_dir
+            from agent_mesh.core.human_action_writer import human_action_writer_status
+            status = human_action_writer_status(config_from_agent_dir(journal_dir))
+            if not status["effective_enabled"]:
+                raise EventProtocolError(
+                    "HUMAN_ACTION_CONTRACT_WRITE_DISABLED: " + ",".join(status["reason_codes"])
+                )
+            raise EventProtocolError("HUMAN_ACTION_WRITER_APPEND_AUTHORITY_REQUIRED")
+    if event.kind == "human_action_writer_capability_changed":
+        from agent_mesh.core.human_action_writer import consume_writer_capability_append_receipt
+        if not consume_writer_capability_append_receipt(
+            _writer_capability_receipt, _lock_handle, path, event.actor, event.payload
+        ):
+            raise EventProtocolError("HUMAN_ACTION_WRITER_APPEND_AUTHORITY_REQUIRED")
+    elif _writer_capability_receipt is not None:
+        raise EventProtocolError("HUMAN_ACTION_WRITER_APPEND_AUTHORITY_DOMAIN_MISMATCH")
+    elif not requires_writer_capability(event.kind, event.payload) and (
+        _writer_guard_receipt is not None or _writer_guarded
+    ):
+        raise EventProtocolError("HUMAN_ACTION_WRITER_APPEND_AUTHORITY_DOMAIN_MISMATCH")
+
+    maintenance_event = event.kind in {
+        "human_action_maintain_revised", "human_action_maintain_withdrawn",
+    }
+    maintenance_config = None
+    if _maintenance_writer_guard_receipt is not None or maintenance_event:
+        from agent_mesh.core.human_action_maintenance_writer import maintenance_writer_guard_config
+        if maintenance_event:
+            maintenance_config = maintenance_writer_guard_config(
+                _maintenance_writer_guard_receipt, _lock_handle, path, event,
+            )
+        if maintenance_config is None:
+            raise EventProtocolError("MAINTENANCE_WRITER_APPEND_GUARD_REQUIRED")
+
     journal_dir.mkdir(parents=True, exist_ok=True)
     from agent_mesh.core.recovery import recover
 
+    trace_human_response = event.kind == "human_action_responded"
+    append_started_at = time.monotonic() if trace_human_response else 0.0
     recover(path, journal_dir)
-    event = _validate_agent_instance_before_append(event, path)
-    if _decision_receipt is None and _capability_receipt is None:
-        projection_conn = _validate_stateful_event_before_append(event, journal_dir)
+    recovered_at = time.monotonic() if trace_human_response else 0.0
+    event = _validate_agent_instance_before_append(
+        event, path, configuration_override=maintenance_config,
+    )
+    instance_checked_at = time.monotonic() if trace_human_response else 0.0
+    if (
+        _decision_receipt is None
+        and _capability_receipt is None
+        and _backlog_tracking_receipt is None
+        and _backlog_referral_receipt is None
+        and _external_attribution_receipt is None
+    ):
+        projection_conn = _validate_stateful_event_before_append(
+            event, journal_dir, configuration_override=maintenance_config,
+            evidence_intake_authority=_evidence_intake_authority,
+        )
     else:
         projection_conn = _validate_stateful_event_before_append(
             event,
             journal_dir,
             decision_receipt=_decision_receipt,
             capability_receipt=_capability_receipt,
+            backlog_tracking_receipt=_backlog_tracking_receipt,
+            backlog_referral_receipt=_backlog_referral_receipt,
+            external_attribution_receipt=_external_attribution_receipt,
             lock_handle=_lock_handle,
+            configuration_override=maintenance_config,
+            evidence_intake_authority=_evidence_intake_authority,
         )
+    validated_at = time.monotonic() if trace_human_response else 0.0
     try:
+        if fixture_guarded:
+            from agent_mesh.core.human_action_writer import _consume_disposable_writer_fixture_guard
+            if not _consume_disposable_writer_fixture_guard(
+                _writer_guard_receipt, _lock_handle, path, event,
+            ):
+                raise EventProtocolError("HUMAN_ACTION_FIXTURE_ADMISSION_INVALID")
+        # Classified canonical Workbench POSTs bind a request-local admission
+        # check. Recheck after validation for direct and domain-owned appends,
+        # before any child recovery marker or durable event can be written.
+        admission = _WORKBENCH_WRITE_ADMISSION.get()
+        if admission is not None:
+            admission()
         if _workbench_append_authorizer is not None:
             # Only a child that passed every stateless, instance, provenance,
             # dispatch, and stateful validator may mint interrupted-run
             # recovery authority. Keep this immediately before durable append.
             _workbench_append_authorizer()
-        return _append_prepared_event(
+        if maintenance_event and maintenance_writer_guard_config(
+            _maintenance_writer_guard_receipt, _lock_handle, path, event,
+        ) is None:
+            raise EventProtocolError("MAINTENANCE_WRITER_APPEND_GUARD_REQUIRED")
+        result = _append_prepared_event(
             path,
             event,
             journal_dir=journal_dir,
             projection_conn=projection_conn,
+            configuration_override=maintenance_config,
         )
+        if trace_human_response:
+            finished_at = time.monotonic()
+            print(
+                "workbench-human-response-event "
+                f"recovery_ms={(recovered_at - append_started_at) * 1000:.1f} "
+                f"instance_ms={(instance_checked_at - recovered_at) * 1000:.1f} "
+                f"stateful_ms={(validated_at - instance_checked_at) * 1000:.1f} "
+                f"durable_ms={(finished_at - validated_at) * 1000:.1f}",
+                file=sys.stderr,
+            )
+        return result
     finally:
+        discard_backlog_tracking_append_receipt(_backlog_tracking_receipt)
+        discard_backlog_referral_append_receipt(_backlog_referral_receipt)
+        discard_external_native_attribution_append_receipt(_external_attribution_receipt)
         if projection_conn is not None:
             if projection_conn.in_transaction:
                 projection_conn.rollback()
@@ -297,8 +651,11 @@ def _append_prepared_event(
     *,
     journal_dir: Path,
     projection_conn: sqlite3.Connection | None,
+    configuration_override: Any = None,
 ) -> AppendResult:
 
+    trace_human_response = event.kind == "human_action_responded"
+    durable_started_at = time.monotonic() if trace_human_response else 0.0
     prev_line, prev_hash = read_tail_line(path)
     next_seq = _next_event_seq(prev_line)
     if event.event_seq is not None and event.event_seq != next_seq:
@@ -322,6 +679,7 @@ def _append_prepared_event(
         line_bytes=len(line),
         size_before=size_before,
     )
+    intent_written_at = time.monotonic() if trace_human_response else 0.0
     _fault_after("B")
 
     if len(line) < 4096:
@@ -337,25 +695,41 @@ def _append_prepared_event(
             partial_path.unlink()
             _fsync_dir(path.parent)
     _fault_after("C")
+    event_written_at = time.monotonic() if trace_human_response else 0.0
 
     _fault_after("D.before")
     os.replace(intent_path, committed_path)
     _fsync_dir(journal_dir)
     _fault_after("D")
+    commit_marked_at = time.monotonic() if trace_human_response else 0.0
 
     _replay_event_placeholder(
         prepared,
         path.parent,
         projection_conn=projection_conn,
+        configuration_override=configuration_override,
     )
     _fault_after("E")
     _fault_after("E.done")
+    projected_at = time.monotonic() if trace_human_response else 0.0
 
     _fault_before_unlink()
     if committed_path.exists():
         committed_path.unlink()
         _fsync_dir(journal_dir)
     _fault_after("F")
+
+    if trace_human_response:
+        finished_at = time.monotonic()
+        print(
+            "workbench-human-response-durable "
+            f"prepare_intent_ms={(intent_written_at - durable_started_at) * 1000:.1f} "
+            f"event_write_ms={(event_written_at - intent_written_at) * 1000:.1f} "
+            f"commit_marker_ms={(commit_marked_at - event_written_at) * 1000:.1f} "
+            f"projection_commit_ms={(projected_at - commit_marked_at) * 1000:.1f} "
+            f"cleanup_ms={(finished_at - projected_at) * 1000:.1f}",
+            file=sys.stderr,
+        )
 
     return AppendResult(event=prepared, event_hash=event_hash, line_bytes=line)
 
@@ -472,15 +846,17 @@ def _config_sha256(config: Any) -> str:
     return hashlib.sha256(repr(config).encode("utf-8")).hexdigest()
 
 
-def _validate_agent_instance_before_append(event: Event, events_path: Path) -> Event:
+def _validate_agent_instance_before_append(
+    event: Event, events_path: Path, *, configuration_override: Any = None,
+) -> Event:
     """Resolve and enforce durable instance attribution while holding the append lock."""
 
     from agent_mesh.config import config_from_agent_dir
 
-    config = config_from_agent_dir(events_path.parent)
+    config = configuration_override if configuration_override is not None else config_from_agent_dir(events_path.parent)
     if (
         event.actor in config.identity.integration_registrars
-        and event.kind not in INSTANCE_EVENT_KINDS
+        and event.kind not in INSTANCE_EVENT_KINDS | AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS
     ):
         raise EventProtocolError(f"AGENT_INSTANCE_REGISTRAR_SCOPE_VIOLATION: {event.actor}")
 
@@ -494,6 +870,17 @@ def _validate_agent_instance_before_append(event: Event, events_path: Path) -> E
         raise EventProtocolError(str(exc)) from exc
 
     selected = event.actor_instance_id.strip()
+    if event.kind in AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS:
+        if event.actor not in config.identity.integration_registrars:
+            raise EventProtocolError(
+                "AGENT_NOTIFICATION_RECEIPT_AUTHORITY_INVALID: "
+                "receipt events require a configured integration registrar"
+            )
+        if selected:
+            raise EventProtocolError(
+                "AGENT_NOTIFICATION_RECEIPT_AUTHORITY_INVALID: "
+                "receipt events must not impersonate the target agent instance"
+            )
     direct_human_control = is_direct_human_control_event(event.kind, event.payload)
     manual_registration_bootstrap = (
         event.kind == "agent_instance_registered"
@@ -694,6 +1081,7 @@ def _validate_agent_instance_before_append(event: Event, events_path: Path) -> E
                 if target is None or profile.target != target.participant:
                     raise EventProtocolError(f"RUNTIME_PROFILE_TARGET_MISMATCH: {runtime_profile}")
     candidate = {
+        "event_id": event.event_id,
         "actor": event.actor,
         "actor_instance_id": event.actor_instance_id,
         "entity_id": event.entity_id,
@@ -720,45 +1108,43 @@ def _validate_agent_instance_before_append(event: Event, events_path: Path) -> E
 
 
 def read_tail_line(path: str | Path) -> tuple[bytes, str]:
-    """Return the final line bytes and its sha256 hex hash.
+    """Return the exact final row (including any terminator) and its SHA-256.
 
-    Streaming variant: reads at most _TAIL_READ_BUFFER bytes from the end of the file
-    rather than slurping the entire file. Critical for performance once events.jsonl
-    grows beyond a few MB. Empty or missing files return the first-event sentinel.
+    Read one block for ordinary tails. For longer rows, walk backward to the
+    preceding LF or the start of the file. Missing and empty logs use the sentinel.
     """
-    file_path = Path(path)
     try:
-        size = file_path.stat().st_size
+        handle = Path(path).open("rb")
     except FileNotFoundError:
         return b"", SENTINEL_PREV_HASH
-    if size == 0:
-        return b"", SENTINEL_PREV_HASH
 
-    read_size = min(size, _TAIL_READ_BUFFER)
-    with file_path.open("rb") as handle:
-        handle.seek(size - read_size)
-        chunk = handle.read(read_size)
+    with handle:
+        end = handle.seek(0, os.SEEK_END)
+        if end == 0:
+            return b"", SENTINEL_PREV_HASH
 
-    # Strip trailing newline if present, then take the bytes after the final newline.
-    if chunk.endswith(b"\n"):
-        before_final_nl = chunk[:-1]
-        nl_index = before_final_nl.rfind(b"\n")
-        if nl_index == -1:
-            # We may have only read part of the last line; if the file is bigger than
-            # our buffer and starts mid-line, fall back to a larger read.
-            if size > read_size:
-                with file_path.open("rb") as handle:
-                    handle.seek(max(0, size - min(size, _TAIL_READ_BUFFER * 16)))
-                    chunk = handle.read()
-                before_final_nl = chunk[:-1] if chunk.endswith(b"\n") else chunk
-                nl_index = before_final_nl.rfind(b"\n")
-            line = chunk[nl_index + 1 :] if nl_index != -1 else chunk
-        else:
-            line = chunk[nl_index + 1 :]
-    else:
-        nl_index = chunk.rfind(b"\n")
-        line = chunk[nl_index + 1 :] if nl_index != -1 else chunk
+        parts: list[bytes] = []
+        while end:
+            start = max(0, end - _TAIL_READ_BUFFER)
+            handle.seek(start)
+            chunk = handle.read(end - start)
+            if len(chunk) != end - start:
+                raise EventProtocolError("events.jsonl shortened during tail read")
 
+            # Only the LF at EOF belongs to the row. An LF at the end of
+            # any earlier block is the delimiter and must be included in the search.
+            search_end = len(chunk) - 1 if not parts and chunk.endswith(b"\n") else len(chunk)
+            delimiter = chunk.rfind(b"\n", 0, search_end)
+            if delimiter >= 0 or start == 0:
+                first = chunk[delimiter + 1 :]
+                if not parts:
+                    return first, hash_event_line(first)
+                parts.append(first)
+                break
+            parts.append(chunk)
+            end = start
+
+    line = b"".join(reversed(parts))
     return line, hash_event_line(line)
 
 
@@ -769,29 +1155,98 @@ def get_size(path: str | Path) -> int:
         return 0
 
 
+def _validate_external_attribution_append(event, config, receipt, lock_handle):
+    """Consume exact ingress-backed append authority before any durable write."""
+    from agent_mesh.store.rebuild import (
+        PROJECTION_VERSION, apply_record, file_sha256, rebuild_all,
+        schema_sha256_for_connection, table_hashes_for_connection,
+    )
+    from agent_mesh.store.sqlite import connect
+
+    if receipt is None:
+        raise EventProtocolError("EXTERNAL_NATIVE_ATTRIBUTION_APPEND_AUTHORITY_REQUIRED")
+    conn = None
+    try:
+        result = rebuild_all(config)
+        conn = connect(config.db_path)
+        conn.execute("BEGIN IMMEDIATE")
+        tail_hash = read_tail_line(config.events_path)[1]
+        if not consume_external_native_attribution_append_receipt(
+            receipt, lock_handle=lock_handle, lock_dir=config.agent_dir / ".mail-lock",
+            events_path=config.events_path, db_path=config.db_path,
+            store_id=config.store_id, config_sha256=_config_sha256(config),
+            projection_version=PROJECTION_VERSION,
+            schema_sha256=schema_sha256_for_connection(conn),
+            source_log_sha256=file_sha256(config.events_path),
+            last_event_seq=result.last_event_seq, tail_event_hash=tail_hash,
+            table_hashes=table_hashes_for_connection(conn),
+            operation_key=event.payload.get("operation_key", ""), event=event,
+        ):
+            raise EventProtocolError("EXTERNAL_NATIVE_ATTRIBUTION_RECEIPT_INVALID")
+        if not has_current_direct_human_authority(
+            kind=event.kind, actor=event.actor, payload=event.payload,
+            approval_identities=config.decision_approval_identities,
+            approval_authority_mode=config.decision_approval_authority_mode,
+            approval_authority_revision=config.decision_approval_authority_revision,
+        ):
+            raise EventProtocolError("EXTERNAL_NATIVE_ATTRIBUTION_CURRENT_AUTHORITY_REQUIRED")
+        candidate = replace(
+            event, event_seq=result.last_event_seq + 1, prev_event_hash=tail_hash,
+        ).to_dict()
+        conn.execute("SAVEPOINT external_attribution_candidate")
+        try:
+            apply_record(candidate, config, conn=conn, require_next=True, manage_transaction=False)
+        finally:
+            conn.execute("ROLLBACK TO external_attribution_candidate")
+            conn.execute("RELEASE external_attribution_candidate")
+        return conn
+    except BaseException:
+        discard_external_native_attribution_append_receipt(receipt)
+        if conn is not None:
+            conn.rollback()
+            conn.close()
+        raise
+
+
 def _validate_stateful_event_before_append(
     event: Event,
     agent_dir: Path,
     *,
     decision_receipt: _DecisionAppendReceipt | None = None,
     capability_receipt: _CapabilityAppendReceipt | None = None,
+    backlog_tracking_receipt: BacklogTrackingAppendReceipt | None = None,
+    backlog_referral_receipt: BacklogReferralAppendReceipt | None = None,
+    external_attribution_receipt: ExternalNativeAttributionAppendReceipt | None = None,
     lock_handle: Any = None,
+    configuration_override: Any = None,
+    evidence_intake_authority: object | None = None,
 ) -> sqlite3.Connection | None:
     """Run projection-backed invariants after recovery and before journaling."""
     from agent_mesh.config import config_from_agent_dir
     from agent_mesh.store.rebuild import (
+        _TRACE_HUMAN_RESPONSE_REBUILD,
         DECISION_EVENT_KINDS,
         PROJECTION_VERSION,
+        apply_record,
         file_sha256,
         rebuild_all,
         read_event_records,
         schema_sha256_for_connection,
         table_hashes_for_connection,
+        validated_memory_projection_cached,
         validate_backlog_write,
         validate_decision_event,
         validate_event_projection,
     )
-    from agent_mesh.store.sqlite import connect, initialize_schema
+    from agent_mesh.store.sqlite import connect, initialize_schema, resolve_decision
+
+    if external_attribution_receipt is not None and event.kind not in EXTERNAL_NATIVE_ATTRIBUTION_EVENT_KINDS:
+        discard_external_native_attribution_append_receipt(external_attribution_receipt)
+        raise EventProtocolError("EXTERNAL_NATIVE_ATTRIBUTION_RECEIPT_DOMAIN_MISMATCH")
+    if event.kind in EXTERNAL_NATIVE_ATTRIBUTION_EVENT_KINDS:
+        return _validate_external_attribution_append(
+            event, config_from_agent_dir(agent_dir), external_attribution_receipt, lock_handle,
+        )
 
     if decision_receipt is not None and event.kind not in DECISION_EVENT_KINDS:
         _discard_decision_append_receipt(decision_receipt)
@@ -799,6 +1254,84 @@ def _validate_stateful_event_before_append(
     if capability_receipt is not None and event.kind != "dispatch_run_planned":
         _discard_capability_append_receipt(capability_receipt)
         raise EventProtocolError("capability append receipt cannot authorize another event domain")
+    if backlog_tracking_receipt is not None and event.kind != BACKLOG_TRACKING_EVENT_KIND:
+        discard_backlog_tracking_append_receipt(backlog_tracking_receipt)
+        raise EventProtocolError(
+            "backlog tracking append receipt cannot authorize another event domain"
+        )
+    if backlog_referral_receipt is not None and event.kind not in BACKLOG_REFERRAL_V2_EVENT_KINDS:
+        discard_backlog_referral_append_receipt(backlog_referral_receipt)
+        raise EventProtocolError(
+            "backlog referral append receipt cannot authorize another event domain"
+        )
+    if event.kind in BACKLOG_REFERRAL_V2_EVENT_KINDS:
+        config = config_from_agent_dir(agent_dir)
+        try:
+            if not consume_backlog_referral_append_receipt(
+                backlog_referral_receipt,
+                events_path=config.events_path,
+                lock_handle=lock_handle,
+                event_kind=event.kind,
+                actor=event.actor,
+                actor_instance_id=event.actor_instance_id,
+                entity_id=event.entity_id,
+                payload=event.payload,
+                receiving_store_id=config.store_id,
+            ):
+                raise EventProtocolError("BACKLOG_REFERRAL_APPEND_AUTHORITY_REQUIRED")
+            if event.kind == TARGET_LINK_EVENT_KIND:
+                from agent_mesh.core.backlog_tracking import (
+                    backlog_projection_revision_sha256,
+                )
+
+                rebuild_all(config)
+                conn = connect(config.db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT * FROM backlog_items WHERE id=?", (event.entity_id,)
+                    ).fetchone()
+                finally:
+                    conn.close()
+                expected = str(event.payload.get("expected_item_revision") or "")
+                if row is None:
+                    raise EventProtocolError("BACKLOG_REFERRAL_TARGET_ITEM_MISSING")
+                if backlog_projection_revision_sha256(row) != expected:
+                    raise EventProtocolError("BACKLOG_REFERRAL_TARGET_REVISION_MISMATCH")
+            if event.kind == SOURCE_INTENT_EVENT_KIND:
+                from agent_mesh.core.backlog_tracking import (
+                    backlog_projection_revision_sha256,
+                )
+
+                intent = parse_source_intent(event.payload)
+                rebuild_all(config)
+                conn = connect(config.db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT * FROM backlog_items WHERE id=?",
+                        (intent.source_backlog_id,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row is None:
+                    raise EventProtocolError("BACKLOG_REFERRAL_SOURCE_ITEM_MISSING")
+                if backlog_projection_revision_sha256(row) != intent.source_backlog_revision:
+                    raise EventProtocolError("BACKLOG_REFERRAL_SOURCE_REVISION_MISMATCH")
+        except BacklogReferralV2Error as exc:
+            raise EventProtocolError(str(exc)) from exc
+    if event.kind == BACKLOG_TRACKING_EVENT_KIND:
+        try:
+            normalized_tracking_payload = normalize_backlog_tracking_payload(event.payload)
+            if not consume_backlog_tracking_append_receipt(
+                backlog_tracking_receipt,
+                events_path=agent_dir / "events.jsonl",
+                lock_handle=lock_handle,
+                actor=event.actor,
+                actor_instance_id=event.actor_instance_id,
+                payload=normalized_tracking_payload,
+            ):
+                raise EventProtocolError("BACKLOG_TRACKING_APPEND_AUTHORITY_REQUIRED")
+        except BacklogTrackingError as exc:
+            raise EventProtocolError(str(exc)) from exc
     persisted_capability_receipt = event.payload.get("capability_receipt")
     if event.kind == "dispatch_run_planned" and isinstance(persisted_capability_receipt, dict):
         if capability_receipt is None or not _consume_capability_append_receipt(
@@ -808,13 +1341,56 @@ def _validate_stateful_event_before_append(
             persisted_receipt=persisted_capability_receipt,
         ):
             raise EventProtocolError("DISPATCH_ATTEMPT_CAPABILITY_AUTHORITY_REQUIRED")
-    if event.kind not in DECISION_EVENT_KINDS | DISPATCH_EVENT_KINDS | {
-        "backlog_item_upserted",
-        "res_posted",
-    }:
+    ruling_scope_request = (
+        event.kind == "req_created" and event.payload.get("ruling_scope") is not None
+    )
+    human_action_delegation_request = (
+        event.kind == "req_created"
+        and isinstance(event.payload.get("human_action_delegation"), dict)
+        and event.payload["human_action_delegation"].get("schema") == HUMAN_ACTION_DELEGATION_SCHEMA
+    )
+    if (
+        event.kind
+        not in DECISION_EVENT_KINDS
+        | DISPATCH_EVENT_KINDS
+        | AGENT_RULING_EVENT_KINDS
+        | HUMAN_ACTION_EVENT_KINDS
+        | {"human_action_writer_capability_changed"}
+        | AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS
+        | HANDOFF_EVENT_KINDS
+        | {BACKLOG_TRACKING_EVENT_KIND}
+        | BACKLOG_REFERRAL_V2_EVENT_KINDS
+        | {
+            "backlog_item_upserted",
+            "res_posted",
+        }
+        and not ruling_scope_request
+        and not human_action_delegation_request
+    ):
         return None
 
-    config = config_from_agent_dir(agent_dir)
+    if event.kind in BACKLOG_REFERRAL_V2_EVENT_KINDS:
+        config = config_from_agent_dir(agent_dir)
+        records = read_event_records(config.events_path)
+        candidate = {
+            "actor": event.actor,
+            "actor_instance_id": event.actor_instance_id,
+            "entity_id": event.entity_id,
+            "event_id": event.event_id,
+            "event_seq": (int(records[-1]["event_seq"]) + 1) if records else 1,
+            "kind": event.kind,
+            "occurred_utc": event.occurred_utc,
+            "payload": event.payload,
+            "prev_event_hash": read_tail_line(config.events_path)[1],
+            "thread_id": event.thread_id,
+        }
+        try:
+            validate_event_projection(config, [*records, candidate])
+        except (RuntimeError, ValueError) as exc:
+            raise EventProtocolError(str(exc)) from exc
+        return None
+
+    config = configuration_override if configuration_override is not None else config_from_agent_dir(agent_dir)
     if event.kind in DECISION_EVENT_KINDS:
         if (
             event.kind in {"decision_accepted", "decision_rejected"}
@@ -869,6 +1445,19 @@ def _validate_stateful_event_before_append(
                 raise EventProtocolError(
                     "prepared decision projection changed; retry the operation"
                 )
+            if event.kind != "decision_proposed":
+                target = resolve_decision(conn, event.entity_id)
+                target_row = (
+                    conn.execute(
+                        "SELECT contract_version FROM decisions WHERE dec_ulid=?", (target,)
+                    ).fetchone()
+                    if target is not None
+                    else None
+                )
+                if target_row is not None and int(target_row["contract_version"] or 0) == 8:
+                    raise EventProtocolError(
+                        f"{DECISION_V8_WRITER_DISABLED}: this release cannot mutate a V8 decision"
+                    )
             validate_decision_event(
                 conn,
                 kind=event.kind,
@@ -882,6 +1471,62 @@ def _validate_stateful_event_before_append(
                 approval_authority_revision=config.decision_approval_authority_revision,
             )
             if event.kind == "decision_accepted":
+                from agent_mesh.core.decision_invariants import (
+                    invariant_activation_acceptance_issues,
+                    invariant_resolution_issues,
+                )
+                from agent_mesh.core.decision_schema import (
+                    decision_verification_from_projection,
+                )
+
+                decision_contract = conn.execute(
+                    "SELECT tier FROM decisions WHERE dec_ulid=?", (event.entity_id,)
+                ).fetchone()
+                activation_issues = invariant_activation_acceptance_issues(
+                    conn,
+                    dec_ulid=event.entity_id,
+                    tier=str(decision_contract["tier"] if decision_contract else ""),
+                )
+                if activation_issues:
+                    raise EventProtocolError(
+                        "DECISION_INVARIANT_ACTIVATION_REQUIREMENT: " + "; ".join(activation_issues)
+                    )
+                invariants = [
+                    json.loads(str(item["invariant_json"]))
+                    for item in conn.execute(
+                        "SELECT invariant_json FROM decision_invariants "
+                        "WHERE dec_ulid=? ORDER BY ordinal, invariant_id",
+                        (event.entity_id,),
+                    )
+                ]
+                if invariants:
+                    checks = [
+                        str(item["check_name"])
+                        for item in conn.execute(
+                            "SELECT check_name FROM decision_checks WHERE dec_ulid=?",
+                            (event.entity_id,),
+                        )
+                    ]
+                    verification = [
+                        decision_verification_from_projection(item)
+                        for item in conn.execute(
+                            "SELECT command, execution_mode, argv_json, definition_json, "
+                            "expected_signal, runtime_cost, drift_risk "
+                            "FROM decision_verifications WHERE dec_ulid=?",
+                            (event.entity_id,),
+                        )
+                    ]
+                    invariant_issues = invariant_resolution_issues(
+                        conn,
+                        config.project_root,
+                        invariants=invariants,
+                        required_checks=checks,
+                        verification=verification,
+                    )
+                    if invariant_issues:
+                        raise EventProtocolError(
+                            "DECISION_INVARIANT_PIN_UNRESOLVED: " + "; ".join(invariant_issues)
+                        )
                 from agent_mesh.core.assurance import (
                     assurance_gate_binding,
                     evaluate_transition_assurance,
@@ -925,8 +1570,354 @@ def _validate_stateful_event_before_append(
             raise
         return conn
 
-    rebuild_result = rebuild_all(config)
-    if event.kind in DISPATCH_EVENT_KINDS or event.kind == "res_posted":
+    trace_human_response = event.kind == "human_action_responded"
+    stateful_started_at = time.monotonic() if trace_human_response else 0.0
+    if event.kind in HUMAN_ACTION_EVENT_KINDS:
+        trace_token = _TRACE_HUMAN_RESPONSE_REBUILD.set(trace_human_response)
+        try:
+            rebuild_result = validated_memory_projection_cached(config)
+        finally:
+            _TRACE_HUMAN_RESPONSE_REBUILD.reset(trace_token)
+    else:
+        trace_token = _TRACE_HUMAN_RESPONSE_REBUILD.set(trace_human_response)
+        try:
+            rebuild_result = rebuild_all(config)
+        finally:
+            _TRACE_HUMAN_RESPONSE_REBUILD.reset(trace_token)
+    rebuilt_at = time.monotonic() if trace_human_response else 0.0
+    human_action_recipients: tuple[str, ...] = ()
+    human_action_authority_revision = ""
+    if (
+        human_action_delegation_request
+        or event.kind in HUMAN_ACTION_EVENT_KINDS
+        or event.kind == "human_action_writer_capability_changed"
+        or event.kind == BACKLOG_TRACKING_EVENT_KIND
+    ):
+        authority_conn = connect(config.db_path)
+        try:
+            initialize_schema(authority_conn)
+            authority_row = authority_conn.execute(
+                "SELECT revision_sha256, recipients_json "
+                "FROM human_action_configuration WHERE singleton_id=1"
+            ).fetchone()
+            if authority_row is not None:
+                parsed_recipients = json.loads(str(authority_row["recipients_json"]))
+                if isinstance(parsed_recipients, list):
+                    human_action_recipients = tuple(
+                        str(item) for item in parsed_recipients if isinstance(item, str)
+                    )
+                human_action_authority_revision = str(authority_row["revision_sha256"])
+        finally:
+            authority_conn.close()
+    if (
+        human_action_delegation_request
+        and str(event.payload["human_action_delegation"].get("human_authority_mode") or "")
+        != "human_action_recipients"
+    ):
+        raise EventProtocolError(
+            "HUMAN_ACTION_DELEGATION_HUMAN_AUTHORITY_INVALID: "
+            "decision approval authority does not establish human-action recipient authority"
+        )
+    if human_action_delegation_request and not has_current_direct_human_authority(
+        kind=event.kind,
+        actor=event.actor,
+        payload=event.payload,
+        approval_identities=config.decision_approval_identities,
+        approval_authority_mode=config.decision_approval_authority_mode,
+        approval_authority_revision=config.decision_approval_authority_revision,
+        human_action_recipients=human_action_recipients,
+        human_action_authority_revision=human_action_authority_revision,
+    ):
+        raise EventProtocolError(
+            "HUMAN_ACTION_DELEGATION_HUMAN_AUTHORITY_INVALID: "
+            "delegation requires current direct-human authority"
+        )
+    if event.kind == "human_action_writer_capability_changed" and not has_current_direct_human_authority(
+        kind=event.kind, actor=event.actor, payload=event.payload,
+        approval_identities=config.decision_approval_identities,
+        approval_authority_mode=config.decision_approval_authority_mode,
+        approval_authority_revision=config.decision_approval_authority_revision,
+    ):
+        raise EventProtocolError("HUMAN_ACTION_WRITER_HUMAN_AUTHORITY_INVALID")
+    if (
+        event.kind in HUMAN_ACTION_EVENT_KINDS
+        and has_persisted_direct_human_authority(
+            kind=event.kind,
+            actor=event.actor,
+            payload=event.payload,
+        )
+        and event.kind != "human_action_configuration_revised"
+        and str(event.payload.get("human_authority_mode") or "") != "human_action_recipients"
+    ):
+        raise EventProtocolError(
+            "HUMAN_ACTION_DIRECT_HUMAN_AUTHORITY_INVALID: "
+            "decision approval authority does not establish human-action recipient authority"
+        )
+    if (
+        event.kind in HUMAN_ACTION_EVENT_KINDS
+        and has_persisted_direct_human_authority(
+            kind=event.kind,
+            actor=event.actor,
+            payload=event.payload,
+        )
+        and not has_current_direct_human_authority(
+            kind=event.kind,
+            actor=event.actor,
+            payload=event.payload,
+            approval_identities=config.decision_approval_identities,
+            approval_authority_mode=config.decision_approval_authority_mode,
+            approval_authority_revision=config.decision_approval_authority_revision,
+            human_action_recipients=human_action_recipients,
+            human_action_authority_revision=human_action_authority_revision,
+        )
+    ):
+        raise EventProtocolError(
+            "HUMAN_ACTION_DIRECT_HUMAN_AUTHORITY_INVALID: "
+            f"{event.kind} must bind the current configured human authority"
+        )
+    if event.kind in HUMAN_ACTION_EVENT_KINDS | {"human_action_writer_capability_changed"}:
+        # ``rebuild_all`` above has already replayed and validated the complete
+        # canonical history under the caller-held project lock. Validate only
+        # the candidate against that exact projection inside a savepoint, then
+        # roll the candidate back while retaining the write transaction for the
+        # durable append. Replaying the entire history a second time is
+        # semantically redundant and made direct human responses scale with the
+        # lifetime event count.
+        conn = connect(config.db_path)
+        try:
+            initialize_schema(conn)
+            conn.commit()
+            connected_at = time.monotonic() if trace_human_response else 0.0
+            conn.execute("BEGIN IMMEDIATE")
+            transaction_started_at = time.monotonic() if trace_human_response else 0.0
+            current_schema_sha256 = schema_sha256_for_connection(conn)
+            current_table_hashes = tuple(sorted(table_hashes_for_connection(conn).items()))
+            hashed_at = time.monotonic() if trace_human_response else 0.0
+            if (
+                current_schema_sha256 != rebuild_result.schema_sha256
+                or current_table_hashes != tuple(sorted(rebuild_result.table_hashes.items()))
+            ):
+                conn.rollback()
+                conn.close()
+                # The disposable SQLite projection is not an authority source.
+                # Repair it from the same canonical log before validating the
+                # candidate, then require exact schema and table equivalence.
+                rebuild_all(config)
+                conn = connect(config.db_path)
+                initialize_schema(conn)
+                conn.commit()
+                conn.execute("BEGIN IMMEDIATE")
+                if (
+                    schema_sha256_for_connection(conn) != rebuild_result.schema_sha256
+                    or tuple(sorted(table_hashes_for_connection(conn).items()))
+                    != tuple(sorted(rebuild_result.table_hashes.items()))
+                ):
+                    raise EventProtocolError(
+                        "prepared human-action projection changed; retry the operation"
+                    )
+            if event.kind in {"human_action_created", "human_action_revised"}:
+                source_ref = event.payload.get("source_ref")
+                if (
+                    isinstance(source_ref, dict)
+                    and source_ref.get("kind") == "canonical_reference"
+                    and source_ref.get("domain") == "backlog"
+                    and event.payload.get("kind") == "review"
+                ):
+                    reviewable_domains = {
+                        "decision",
+                        "request",
+                        "response",
+                        "review_assurance",
+                        "handoff",
+                        "agent_ruling",
+                    }
+                    reviewable_evidence = [
+                        reference
+                        for reference in event.payload.get("evidence_refs", [])
+                        if isinstance(reference, dict)
+                        and reference.get("kind") == "canonical_reference"
+                        and reference.get("domain") in reviewable_domains
+                    ]
+                    freshness = [
+                        human_action_reference_freshness(conn, reference)
+                        for reference in reviewable_evidence
+                    ]
+                    if not any(item.get("status") == "current" for item in freshness):
+                        raise EventProtocolError(
+                            "HUMAN_ACTION_REVIEW_ARTIFACT_STALE: a backlog review ask "
+                            "requires at least one current exact reviewable artifact"
+                        )
+            _tail, tail_hash = read_tail_line(config.events_path)
+            candidate = replace(
+                event,
+                event_seq=rebuild_result.last_event_seq + 1,
+                prev_event_hash=tail_hash,
+            ).to_dict()
+            conn.execute("SAVEPOINT human_action_candidate")
+            try:
+                apply_record(
+                    candidate,
+                    config,
+                    conn=conn,
+                    require_next=True,
+                    manage_transaction=False,
+                )
+            except (RuntimeError, ValueError) as exc:
+                conn.execute("ROLLBACK TO human_action_candidate")
+                conn.execute("RELEASE human_action_candidate")
+                raise EventProtocolError(str(exc)) from exc
+            except BaseException:
+                conn.execute("ROLLBACK TO human_action_candidate")
+                conn.execute("RELEASE human_action_candidate")
+                raise
+            conn.execute("ROLLBACK TO human_action_candidate")
+            conn.execute("RELEASE human_action_candidate")
+            # Filesystem evidence is checked only for a new, authorized append,
+            # never during deterministic replay or before candidate authority.
+            # The caller holds the canonical append lock across this check.
+            from agent_mesh.core.human_actions import (
+                HUMAN_ACTION_SCHEMA_V3, require_human_action_evidence_write_readiness,
+                _EVIDENCE_INTAKE_AUTHORITY,
+            )
+            evidence_payload = None
+            current = conn.execute(
+                "SELECT contract_version,revision_number,ask_evidence_json,source_ref_json FROM human_actions WHERE action_id=?",
+                (event.entity_id,),
+            ).fetchone()
+            if current is not None and current["contract_version"] == HUMAN_ACTION_SCHEMA_V3:
+                require_human_action_evidence_write_readiness()
+            if event.kind in {"human_action_created", "human_action_revised"}:
+                if event.payload.get("schema") == HUMAN_ACTION_SCHEMA_V3:
+                    require_human_action_evidence_write_readiness()
+                    submitted_evidence = {key: event.payload[key] for key in (
+                        "media_refs", "text_diff_ref", "text_diff_assets",
+                    ) if key in event.payload}
+                    incumbent_evidence = json.loads(str(current["ask_evidence_json"])) if current is not None else None
+                    if (submitted_evidence != incumbent_evidence
+                            and evidence_intake_authority is not _EVIDENCE_INTAKE_AUTHORITY):
+                        raise EventProtocolError(
+                            "HUMAN_ACTION_EVIDENCE_INTAKE_REQUIRED: explicitly select evidence using trusted intake"
+                        )
+                    evidence_payload = event.payload
+            elif event.kind != "human_action_configuration_revised":
+                if current is not None and current["contract_version"] == HUMAN_ACTION_SCHEMA_V3:
+                    if event.kind in {"human_action_responded", "human_action_resolved"}:
+                        # New evidence-bearing answers must still concern their
+                        # exact current source. Keep this admission-only: replay
+                        # and native decision acceptance retain their own rules.
+                        from agent_mesh.store.rebuild import _require_current_reference
+                        _require_current_reference(
+                            conn, json.loads(str(current["source_ref_json"])), field="source_ref",
+                        )
+                        authored = conn.execute(
+                            "SELECT payload_json FROM human_action_revisions "
+                            "WHERE action_id=? AND revision_number=?",
+                            (event.entity_id, current["revision_number"]),
+                        ).fetchone()
+                        if authored is None:
+                            raise EventProtocolError("HUMAN_ACTION_EVIDENCE_UNAVAILABLE: current authored revision missing")
+                        evidence_payload = json.loads(str(authored["payload_json"]))
+            if evidence_payload is not None:
+                require_human_action_evidence_write_readiness()
+                from agent_mesh.core.human_action_evidence import resolve_action_evidence
+                evidence = resolve_action_evidence(config.project_root, evidence_payload)
+                if evidence.status not in {"verified", "no_reference"}:
+                    raise EventProtocolError(
+                        f"HUMAN_ACTION_EVIDENCE_{evidence.status.upper()}: {evidence.detail}"
+                    )
+            if trace_human_response:
+                finished_at = time.monotonic()
+                print(
+                    "workbench-human-response-stateful "
+                    f"rebuild_ms={(rebuilt_at - stateful_started_at) * 1000:.1f} "
+                    f"authority_ms={(connected_at - rebuilt_at) * 1000:.1f} "
+                    f"begin_ms={(transaction_started_at - connected_at) * 1000:.1f} "
+                    f"hash_ms={(hashed_at - transaction_started_at) * 1000:.1f} "
+                    f"candidate_ms={(finished_at - hashed_at) * 1000:.1f}",
+                    file=sys.stderr,
+                )
+        except BaseException:
+            conn.rollback()
+            conn.close()
+            raise
+        return conn
+    if event.kind == BACKLOG_TRACKING_EVENT_KIND:
+        if not has_current_direct_human_authority(
+            kind=event.kind,
+            actor=event.actor,
+            payload=event.payload,
+            approval_identities=config.decision_approval_identities,
+            approval_authority_mode=config.decision_approval_authority_mode,
+            approval_authority_revision=config.decision_approval_authority_revision,
+            human_action_recipients=human_action_recipients,
+            human_action_authority_revision=human_action_authority_revision,
+        ):
+            raise EventProtocolError(
+                "BACKLOG_TRACKING_DIRECT_HUMAN_AUTHORITY_INVALID: "
+                "tracking requires current configured human authority"
+            )
+        records = read_event_records(config.events_path)
+        candidate = {
+            "actor": event.actor,
+            "entity_id": event.entity_id,
+            "event_id": event.event_id,
+            "event_seq": (int(records[-1]["event_seq"]) + 1) if records else 1,
+            "kind": event.kind,
+            "occurred_utc": event.occurred_utc,
+            "payload": event.payload,
+            "prev_event_hash": read_tail_line(config.events_path)[1],
+            "thread_id": event.thread_id,
+        }
+        try:
+            reduce_backlog_tracking([*records, candidate])
+        except BacklogTrackingError as exc:
+            raise EventProtocolError(str(exc)) from exc
+        return None
+    if event.kind in {
+        "agent_ruling_acknowledged",
+        "agent_ruling_challenged",
+    }:
+        if not has_current_direct_human_authority(
+            kind=event.kind,
+            actor=event.actor,
+            payload=event.payload,
+            approval_identities=config.decision_approval_identities,
+            approval_authority_mode=config.decision_approval_authority_mode,
+            approval_authority_revision=config.decision_approval_authority_revision,
+        ):
+            raise EventProtocolError(
+                "AGENT_RULING_HUMAN_AUTHORITY_INVALID: "
+                f"{event.kind} must bind the current configured human authority"
+            )
+    if (
+        event.kind in {"req_status_changed", "req_hygiene_changed"}
+        and not (
+            event.kind == "req_status_changed"
+            and not is_direct_human_control_event(event.kind, event.payload)
+        )
+        and not has_current_direct_human_authority(
+            kind=event.kind,
+            actor=event.actor,
+            payload=event.payload,
+            approval_identities=config.decision_approval_identities,
+            approval_authority_mode=config.decision_approval_authority_mode,
+            approval_authority_revision=config.decision_approval_authority_revision,
+        )
+    ):
+        raise EventProtocolError(
+            "REQUEST_LIFECYCLE_HUMAN_AUTHORITY_INVALID: request status and hygiene "
+            "changes from human controls require current direct-human authority"
+        )
+    if (
+        event.kind in DISPATCH_EVENT_KINDS
+        or event.kind in AGENT_RULING_EVENT_KINDS
+        or event.kind in HUMAN_ACTION_EVENT_KINDS
+        or event.kind in AGENT_OUTCOME_NOTIFICATION_EVENT_KINDS
+        or event.kind in HANDOFF_EVENT_KINDS
+        or event.kind == "res_posted"
+        or ruling_scope_request
+        or human_action_delegation_request
+    ):
         if event.kind == "review_assurance_retired":
             if event.actor not in config.decision_approval_identities:
                 raise EventProtocolError(
@@ -987,9 +1978,12 @@ def _validate_stateful_event_before_append(
             "kind": event.kind,
             "occurred_utc": event.occurred_utc,
             "payload": event.payload,
+            "prev_event_hash": read_tail_line(agent_dir / "events.jsonl")[1],
             "thread_id": event.thread_id,
         }
         try:
+            if event.kind in HANDOFF_EVENT_KINDS:
+                validate_handoff_artifacts(config, event.payload)
             validate_event_projection(config, [*records, candidate])
         except (RuntimeError, ValueError) as exc:
             raise EventProtocolError(str(exc)) from exc
@@ -1015,10 +2009,53 @@ def _validate_stateful_event_before_append(
                 raise EventProtocolError("prepared backlog projection changed; retry the operation")
             validate_backlog_write(conn, item_id, intent)
             current = conn.execute(
-                "SELECT status FROM backlog_items WHERE id=?", (item_id,)
+                "SELECT backlog_items.status, backlog_items.owner_instance_id, "
+                "backlog_items.meta_json, agent_instances.label "
+                "AS owner_instance_label FROM backlog_items "
+                "LEFT JOIN agent_instances ON agent_instances.id="
+                "backlog_items.owner_instance_id WHERE backlog_items.id=?",
+                (item_id,),
             ).fetchone()
             previous_status = str(current["status"] or "") if current is not None else "none"
             next_status = str(event.payload.get("status") or previous_status)
+            previous_meta: dict[str, Any] = {}
+            if current is not None:
+                try:
+                    parsed_meta = json.loads(str(current["meta_json"] or "{}"))
+                except (TypeError, ValueError):
+                    parsed_meta = {}
+                if isinstance(parsed_meta, dict):
+                    previous_meta = parsed_meta
+            previous_owner_instance_id = (
+                str(current["owner_instance_id"] or "") if current is not None else ""
+            )
+            owner_label = str(current["owner_instance_label"] or "") if current is not None else ""
+            if not owner_label:
+                candidate_owner_id = str(
+                    event.payload.get("owner_instance_id") or previous_owner_instance_id
+                ).strip()
+                if candidate_owner_id:
+                    owner_row = conn.execute(
+                        "SELECT label FROM agent_instances WHERE id=?", (candidate_owner_id,)
+                    ).fetchone()
+                    owner_label = str(owner_row["label"] or "") if owner_row is not None else ""
+            try:
+                attention_provenance = derive_active_backlog_attention_provenance(
+                    read_event_records(config.events_path), item_id
+                )
+                validate_backlog_attention_admission(
+                    item_id=item_id,
+                    actor=event.actor,
+                    actor_instance_id=event.actor_instance_id,
+                    payload=event.payload,
+                    previous_attention=previous_meta.get("human_attention"),
+                    previous_provenance=attention_provenance,
+                    previous_owner_instance_id=previous_owner_instance_id,
+                    previous_owner_label=owner_label,
+                    previous_status=previous_status,
+                )
+            except BacklogAttentionError as exc:
+                raise EventProtocolError(str(exc)) from exc
             transition = f"{previous_status}->{next_status}"
             if previous_status != next_status:
                 from agent_mesh.core.assurance import (
@@ -1142,7 +2179,7 @@ def _next_event_seq(prev_line: bytes) -> int:
         raise EventProtocolError("events.jsonl tail is not newline-terminated")
     try:
         previous = json.loads(prev_line)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise EventProtocolError("events.jsonl tail is not valid JSON") from exc
     try:
         return int(previous["event_seq"]) + 1
@@ -1270,6 +2307,7 @@ def _replay_event_placeholder(
     agent_dir: Path,
     *,
     projection_conn: sqlite3.Connection | None = None,
+    configuration_override: Any = None,
 ) -> None:
     """Step [E] of the §6.2 pipeline — DB transaction + view regeneration."""
     from agent_mesh.config import config_from_agent_dir
@@ -1277,7 +2315,7 @@ def _replay_event_placeholder(
     from agent_mesh.store.sqlite import set_meta
     from agent_mesh.views import render_all
 
-    config = config_from_agent_dir(agent_dir)
+    config = configuration_override if configuration_override is not None else config_from_agent_dir(agent_dir)
     if projection_conn is None:
         apply_event(event, agent_dir=agent_dir)
     else:
@@ -1290,7 +2328,8 @@ def _replay_event_placeholder(
         )
         set_meta(projection_conn, "events_jsonl_sha", file_sha256(config.events_path))
         projection_conn.commit()
-    render_all(config)
+    if event.kind not in HUMAN_ACTION_EVENT_KINDS:
+        render_all(config)
 
 
 def _fsync_dir(path: Path) -> None:

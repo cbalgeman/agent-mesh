@@ -3,6 +3,115 @@
 All notable public changes to Agent Mesh are recorded here. Agent Mesh is
 pre-1.0, so minor releases may change command or storage contracts.
 
+## [0.5.0] - 2026-11-29
+
+Portable distribution scope: stdlib core, Attention, and document evidence are
+included. Native Library count admission is disabled; selected counts requiring
+the helper return incomplete. No native helper or build-on-request is shipped.
+
+Agent Mesh 0.5 makes human attention and cross-session continuity explicit
+without transferring approval authority to agents or copying full chat history
+into the canonical store.
+
+### What is new for people using Agent Mesh
+
+- Use the opt-in **Needs You** Workbench view for concise, typed questions,
+  choices, reviews, actions, and exact decision approvals addressed to configured
+  people. Attention order stays separate from backlog priority, urgency, work
+  status, and approval authority. Curators may organize configured queues but
+  cannot answer, approve, delegate, or expand their own authority.
+- Resume work from one bounded canonical checkpoint selected by exact handoff ID,
+  lane, or linked work. Checkpoints preserve steering, constraints, evidence,
+  uncertainties, and ordered next work without copying a transcript. Changed
+  linked records now make the saved next action explicitly require revalidation.
+- Inspect non-governing agent rulings and assumptions separately from decisions.
+  Review evidence never approves a decision; acceptance remains a direct human
+  action against the exact current decision revision.
+- Review the currently filtered Proposed decisions as a sequential Workbench
+  queue. Each item opens on its exact comparison, shows whether verification is
+  current for that revision and worktree subject, and offers Approve, Correct,
+  or Skip without a bulk or inferred approval path.
+- Inspect public agent handles and linked work in Workbench under
+  **Work → Monitor → Agent sessions and recovery evidence**. Managed running,
+  addressable idle, stale lease, failed, indeterminate, externally managed, and
+  historical states are evidence classifications, not presence or reliability
+  scores. Exact dispatch and backlog links provide a
+  bounded recovery path while canonical activity remains explicitly distinct
+  from provider context, receipt, attention, and authority.
+- Query structured, path-scoped decision invariants and freshness through Agent Q
+  and the Workbench Current Rules view. Bounded context reports omissions and
+  fails closed rather than turning unavailable or oversized context into an
+  empty success.
+- Rehydrate an exact handoff into one compact, content-bound packet containing
+  the objective, stop line, applicable in-force rules, active references,
+  unresolved linked human actions, freshness, omissions, and verification
+  pointers. The ordinary bootstrap now points to the protocol catalog instead
+  of embedding it; `agent-q context bootstrap --full` remains the explicit
+  discovery surface.
+- From a local Workbench bookmark opened as a file, select a linked Markdown or
+  text filename in **Needs You** to open it in the same tab. Use your browser's
+  Back button to return to the ask.
+- Start a fresh agent session with an ordered provider-neutral bootstrap sequence
+  that shows the public-handle binding state, exact resume selectors, planned-path
+  preflight, and scoped Needs You lookup. `handoff save --help` now includes a
+  complete compact checkpoint example.
+- Inspect managed Dispatch chains as one readable root and its follow-ups while
+  retaining every canonical REQ and RES. Failure output now prints copyable
+  preflight, retry, reconciliation, detail, and log commands. Dispatch actor
+  authority is validated before canonical planning, and a later identity failure
+  terminalizes the planned attempt instead of leaving blocking residue.
+
+### Integrity, privacy, and compatibility
+
+- Workbench and Agent Q read current handoffs, human actions, rulings, decision
+  invariants, and review assurance from the same append-only project store with
+  bounded, version-bearing references and explicit freshness.
+- Open an existing evidence-bearing v3 **Needs You** ask to review its pinned
+  evidence. The portable build keeps creation and revision of those asks and
+  new ordinary responses and resolutions on them disabled.
+- Direct-human authority is not inferred from a name, participant order, role,
+  provider, model, agent handle, or curator status. Automated execution cannot
+  attribute a write to a human.
+- Git decision checks use a closed command boundary with bounded arguments and no
+  shell. Workbench cross-origin responses use fixed safe values rather than
+  reflecting caller-controlled headers.
+- Public distributions exclude local canonical records, project reviews,
+  private fixtures, and development-only tests.
+
+### Upgrade steps
+
+1. Back up the target repository's `.agent-mesh` directory and install
+   `my-agent-mesh==0.5.0` from PyPI once available.
+2. Verify the loaded installation with `agent-mesh --version`,
+   `agent-mesh doctor`, and `agent-mesh adopt --repo . --check` before enabling
+   new event-producing features. If the checks report legacy participant
+   compatibility, the project owner must set the approved human participants
+   in `[decision_approval].human_approvers` in `.agent-mesh/config.toml` and
+   rerun both checks.
+3. Run `agent-q verify-chain`, then use
+   `agent-q decisions preflight --path <planned-path> --json` for every initial
+   task path. A task preflight with no `--path` now exits 2 instead of implying
+   that path-scoped rules were evaluated.
+4. Configure Needs You recipients and optional curators explicitly in the
+   Workbench. Existing projects remain disabled until a human enables the
+   feature; wake-capable behavior remains off and zero-budget by default.
+5. Refresh an installed managed Workbench only after verifying the candidate's
+   provenance and compatibility against a private copy of the mature project.
+   Before enabling writes, confirm matching code fingerprints and successful
+   project reads on the actual Workbench service and installed CLI reader.
+
+### Boundaries
+
+After v0.5 writes human-action, handoff, ruling, invariant, or newer dispatch
+events, a v0.4 reader is not a supported rollback. Keep a compatible v0.5 reader
+or stop affected writes; never patch historical events or copy an older
+projection over canonical history.
+
+This release does not make provider authentication durable, prove that a model
+retained delivered context, enable notifications or deadlines, make delegation
+the default, synchronize stores across devices, or grant publication authority
+to an agent. Provider-login durability remains monitoring-only.
+
 ## [0.4.2] - 2026-09-07
 
 Agent Mesh 0.4.2 closes the remaining review and approval traps found during
@@ -398,6 +507,7 @@ compatibility reader can still load their supported top-level values, but
 adoption cannot safely synthesize the missing project identity table without a
 reviewed migration.
 
+[0.5.0]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.5.0
 [0.4.2]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.4.2
 [0.4.1]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.4.1
 [0.4.0]: https://github.com/cbalgeman/agent-mesh/releases/tag/v0.4.0

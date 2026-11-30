@@ -9,11 +9,17 @@ MAX_DECISION_DIGEST_BYTES = 9_000
 MAX_DECISION_DIGEST_RULE_CHARS = 360
 MAX_DECISION_DIGEST_TITLE_CHARS = 140
 MAX_DECISION_DIGEST_ITEMS = 3
+MAX_PROPOSED_DECISION_DIGEST_ITEMS = 3
 
 _ENFORCEMENT_PRIORITY = {
     "required": 0,
     "advisory": 1,
     "none": 2,
+}
+
+_DISPOSITION_PRIORITY = {
+    "requires_check": 0,
+    "advisory": 1,
 }
 
 
@@ -60,8 +66,8 @@ def _decision_priority(decision: dict[str, Any]) -> tuple[int, int, str]:
     """Put effective rules first, then configured required rules, deterministically."""
 
     return (
+        _DISPOSITION_PRIORITY.get(str(decision.get("disposition")), 2),
         _ENFORCEMENT_PRIORITY.get(str(decision.get("effective_enforcement")), 3),
-        _ENFORCEMENT_PRIORITY.get(str(decision.get("configured_enforcement")), 3),
         _one_line(decision.get("id"), maximum=80),
     )
 
@@ -82,7 +88,8 @@ def _decision_lines(raw_decision: dict[str, Any]) -> list[str]:
         f"rule: {rule}",
         (
             f"tier: {tier_label} | status: {raw_decision.get('status', '')} | "
-            f"effective: {raw_decision.get('effective_enforcement', '')}"
+            f"effective: {raw_decision.get('effective_enforcement', '')} | "
+            f"disposition: {raw_decision.get('disposition', 'advisory')}"
         ),
         f"applies: {_match_text(raw_decision)}",
         f"pin: body_sha256={body_sha}",
@@ -111,6 +118,17 @@ def _omission_line(count: int) -> str:
         f"+{count} more applicable decision{'s' if count != 1 else ''} omitted to preserve "
         "the digest byte bound; run agent-q decisions preflight --json for the full envelope."
     )
+
+
+def _proposed_omission_line(count: int) -> str:
+    return (
+        f"+{count} more proposed decision{'s' if count != 1 else ''} omitted; "
+        "run agent-q decisions preflight --include-proposed --json for the full envelope."
+    )
+
+
+def _fits(lines: list[str]) -> bool:
+    return len("\n".join(lines).encode("utf-8")) <= MAX_DECISION_DIGEST_BYTES
 
 
 def render_decision_digest(context: dict[str, Any]) -> str:
@@ -145,21 +163,52 @@ def render_decision_digest(context: dict[str, Any]) -> str:
         (item for item in decisions if isinstance(item, dict)),
         key=_decision_priority,
     )
+    authoritative = [item for item in ordered if item.get("status") != "proposed"]
+    proposed = [item for item in ordered if item.get("status") == "proposed"]
     visible = 0
-    for index, raw_decision in enumerate(ordered):
+    for index, raw_decision in enumerate(authoritative):
         candidate = [*lines, *_decision_lines(raw_decision)]
-        remaining = len(ordered) - index - 1
-        bounded_candidate = (
-            [*candidate, "", _omission_line(remaining)] if remaining else candidate
-        )
-        if len("\n".join(bounded_candidate).encode("utf-8")) > MAX_DECISION_DIGEST_BYTES:
+        remaining = len(authoritative) - index - 1
+        bounded_candidate = list(candidate)
+        if remaining:
+            bounded_candidate.extend(["", _omission_line(remaining)])
+        if proposed:
+            bounded_candidate.extend(["", _proposed_omission_line(len(proposed))])
+        if not _fits(bounded_candidate):
             break
         lines = candidate
         visible += 1
 
-    omitted = len(ordered) - visible
-    if omitted:
-        lines.extend(["", _omission_line(omitted)])
+    authoritative_omitted = len(authoritative) - visible
+    if authoritative_omitted:
+        lines.extend(["", _omission_line(authoritative_omitted)])
+
+    proposed_visible = 0
+    if proposed:
+        heading = [
+            "",
+            "Proposed preview — NON-ENFORCING; human approval is required before authority.",
+        ]
+        if _fits([*lines, *heading, "", _proposed_omission_line(len(proposed))]):
+            lines.extend(heading)
+            for raw_decision in proposed[:MAX_PROPOSED_DECISION_DIGEST_ITEMS]:
+                candidate = [*lines, *_decision_lines(raw_decision)]
+                remaining = len(proposed) - proposed_visible - 1
+                bounded_candidate = (
+                    [*candidate, "", _proposed_omission_line(remaining)]
+                    if remaining
+                    else candidate
+                )
+                if not _fits(bounded_candidate):
+                    break
+                lines = candidate
+                proposed_visible += 1
+
+    proposed_omitted = len(proposed) - proposed_visible
+    if proposed_omitted:
+        omission = ["", _proposed_omission_line(proposed_omitted)]
+        if _fits([*lines, *omission]):
+            lines.extend(omission)
 
     rendered = "\n".join(lines)
     if len(rendered.encode("utf-8")) > MAX_DECISION_DIGEST_BYTES:

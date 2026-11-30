@@ -61,13 +61,14 @@ families rather than models, and CLI/core dispatch contain no provider-specific
 factory branch. Agent Mesh currently ships only the Codex driver. Other providers
 can participate when started externally, or a project can explicitly select a
 digest-pinned, one-shot V1 local driver whose canonical trust source remains
-`project-local`. Exact/resumable continuity remains unavailable until Agent Mesh
+`project-local`. Provider-native resumable continuity remains unavailable until Agent Mesh
 ships and reviews the corresponding built-in driver.
 
-For `openai` + `codex-cli`, an exact resumable profile uses Codex app-server over
-stdio. The trusted handshake starts a provider thread when no compatible canonical
-instance exists. Codex 0.147 materializes that persisted thread at its first turn,
-so the same child-bound app-server remains alive through canonical registration and
+For `openai` + `codex-cli`, a resumable profile uses Codex app-server over stdio
+after the installed runtime proves the required generated-schema contract. The
+trusted handshake starts a provider thread when no compatible canonical
+instance exists. Codex materializes that persisted thread at its first turn, so
+the same child-bound app-server remains alive through canonical registration and
 the first managed turn. On a later process invocation, Agent Mesh enumerates
 bounded Codex thread metadata through app-server for the exact project root,
 hashes each provider thread ID in the project scope, and resumes only the single
@@ -119,6 +120,13 @@ Once a participant has an active instance, an unbound canonical write from that
 participant fails closed. A bound handle must belong to the event's `--from` or
 `--actor` participant. This prevents provider-only attribution and accidental
 fallback to the human default sender.
+
+Actor flags name the participant, not the public instance handle. When
+`--instance` is bound, the safest and shortest form is to omit `--from` or
+`--actor`; Agent Mesh derives the owning participant. If a caller redundantly
+repeats that same bound public handle in the actor flag, the CLI normalizes it
+to the owner. It never stores the handle as the participant, and an unrelated
+participant still fails closed.
 
 Hand a request or backlog item to another active instance using its handle:
 
@@ -196,6 +204,30 @@ agent adapter that lacks the automatic identity handshake, even for a launch-onl
 run that will not post a response.
 
 ## Inspect and manage public state
+
+Workbench's **Monitor** view (the compatibility route remains `running`)
+combines the public handle with current managed
+dispatch and lease evidence, open backlog work owned by the instance, last
+canonical activity, runtime profile, and resumability. Its state labels have a
+deliberately narrow meaning:
+
+- **Managed running** requires an attached planned or started dispatch and an
+  open lease whose exact TTL has not expired.
+- **Stale lease** means that an attached open lease is past its exact TTL.
+- **Failed** records a failed managed launch or terminal instance outcome.
+- **Addressable and idle** requires a managed resumable lifecycle with exact
+  session identity and no attached current run.
+- **Externally managed** means the public handle is active but Agent Mesh owns
+  neither a current run nor a heartbeat for it.
+- **Indeterminate** means the registry is active but run, lease, or lifecycle
+  evidence is incomplete. Missing evidence never becomes an inactive claim.
+
+Completed, cancelled, and retired handles remain filterable history. Every
+state is a read-only projection and every list is bounded. Last canonical
+activity is not a heartbeat, and none of these labels proves provider context,
+receipt by a particular chat, human or agent attention, authority, or
+reliability. The view links exact dispatch and backlog records for inspection;
+it does not launch, retry, retire, or reassign work by itself.
 
 ```bash
 agent-q instances list --participant claude

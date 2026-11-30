@@ -23,7 +23,6 @@ from agent_mesh.core.agent_instances import (
     reduce_agent_instances,
     reset_agent_instance,
     resolve_agent_instance_from_records,
-    selected_agent_instance,
 )
 from agent_mesh.core.chain import ChainAnchor, ChainResult
 from agent_mesh.core.events import (
@@ -35,11 +34,17 @@ from agent_mesh.core.events import (
 from agent_mesh.core.instance_registry import (
     ResolvedRuntimeIdentity,
     append_instance_launch_bound,
+    preflight_dispatch_registrar,
     preflight_runtime_identity,
     reconcile_instance_terminal_suffix,
     resolve_or_register_runtime_identity,
 )
 from agent_mesh.core.lock import LockHandle
+from agent_mesh.core import native_attribution as native_attribution_module
+from agent_mesh.core.native_attribution import (
+    NativeAttributionError,
+    validate_native_attribution,
+)
 from agent_mesh.store.read_model import ReadModelUnavailable, capture_event_snapshot
 from agent_mesh.store.rebuild import read_event_records
 from agent_mesh.core.ids import new_public_message_id, new_ulid
@@ -490,7 +495,10 @@ def _reconcile_terminated_run_suffixes(
             run_id=run_id,
             outcome=instance_outcome,
             dispatcher=actor,
-            dispatcher_instance_id=_dispatcher_instance_id(config.events_path, actor=actor),
+            dispatcher_instance_id=preflight_dispatch_registrar(
+                config,
+                registrar=actor,
+            ),
             lock_acquired=True,
         )
         changed = changed or instance_suffix_incomplete
@@ -558,6 +566,7 @@ def execute_launch_plan(
     if not 1 <= lease_ttl_seconds <= 86_400:
         raise ValueError("dispatch lease ttl must be between 1 and 86400 seconds")
     lease_id = new_ulid("lease")
+    lease_acquired = False
     request = AgentRunRequest(
         run_id=plan.run_id,
         target_agent=plan.target_agent,
@@ -584,20 +593,19 @@ def execute_launch_plan(
         # identity before any recovery helper can append a missing suffix or
         # return an already-terminal result.
         _validate_recovery_plan(initial_planned, plan)
-
-    dispatcher_instance_id = _dispatcher_instance_id(path, actor=actor)
-    recovered = _reconcile_existing_managed_run(
-        config,
-        plan=plan,
-        events_path=path,
-        actor=actor,
-        dispatcher_instance_id=dispatcher_instance_id,
-        lock_acquired=lock_acquired,
-        verify=verify,
-        now=stamp,
-    )
-    if recovered is not None:
-        return recovered
+        dispatcher_instance_id = preflight_dispatch_registrar(config, registrar=actor)
+        recovered = _reconcile_existing_managed_run(
+            config,
+            plan=plan,
+            events_path=path,
+            actor=actor,
+            dispatcher_instance_id=dispatcher_instance_id,
+            lock_acquired=lock_acquired,
+            verify=verify,
+            now=stamp,
+        )
+        if recovered is not None:
+            return recovered
 
     if not _runtime_identity_provider_configured(runtime_adapter):
         raise ValueError(
@@ -612,6 +620,8 @@ def execute_launch_plan(
             plan.input_message_id,
             allow_superseding=bool(plan.policy_id and plan.attempt_number > 1),
         )
+    if initial_planned is None:
+        dispatcher_instance_id = preflight_dispatch_registrar(config, registrar=actor)
 
     records = read_event_records(path)
     planned = _run_event(records, kind="dispatch_run_planned", run_id=plan.run_id)
@@ -639,19 +649,22 @@ def execute_launch_plan(
     try:
         handshake = _runtime_identity_handshake(runtime_adapter, request)
     except Exception:
+        # Provider inventory and exact-session recovery failures are not
+        # identity-validation failures. Preserve the planned recovery point so
+        # the provider-specific ambiguity can be resolved without fabricating a
+        # canonical terminal outcome.
         _abort_runtime_identity_handshake(runtime_adapter, request)
         raise
-    if handshake is None:
-        _abort_runtime_identity_handshake(runtime_adapter, request)
-        raise ValueError(
-            "AGENT_INSTANCE_RUNTIME_UNBOUND: agent dispatch requires an "
-            "automatic runtime identity handshake"
-        )
 
-    if handshake.participant.strip().lower() != plan.target_agent:
-        _abort_runtime_identity_handshake(runtime_adapter, request)
-        raise ValueError("AGENT_INSTANCE_RUNTIME_TARGET_MISMATCH")
+    runtime_identity: ResolvedRuntimeIdentity | None = None
     try:
+        if handshake is None:
+            raise ValueError(
+                "AGENT_INSTANCE_RUNTIME_UNBOUND: agent dispatch requires an "
+                "automatic runtime identity handshake"
+            )
+        if handshake.participant.strip().lower() != plan.target_agent:
+            raise ValueError("AGENT_INSTANCE_RUNTIME_TARGET_MISMATCH")
         preflight_runtime_identity(
             config,
             handshake,
@@ -660,12 +673,6 @@ def execute_launch_plan(
             parent_instance_id=dispatcher_instance_id,
             originating_run_id=plan.run_id,
         )
-    except Exception:
-        _abort_runtime_identity_handshake(runtime_adapter, request)
-        raise
-
-    runtime_identity: ResolvedRuntimeIdentity | None = None
-    try:
         runtime_identity = _resolve_managed_runtime_identity(
             config,
             path=path,
@@ -703,11 +710,13 @@ def execute_launch_plan(
                 ),
                 verify=verify,
             )
+            lease_acquired = True
         else:
             payload = lease.get("payload")
             if not isinstance(payload, dict) or not isinstance(payload.get("lease_id"), str):
                 raise ValueError("AGENT_INSTANCE_RECOVERY_LEASE_INVALID")
             lease_id = payload["lease_id"]
+            lease_acquired = True
 
         records = read_event_records(path)
         if _run_event(records, kind="dispatch_run_started", run_id=plan.run_id) is None:
@@ -804,6 +813,25 @@ def execute_launch_plan(
         response_candidate_status = None
         response_candidate_reason = None
         output_message_id = None
+        native_attribution = None
+        if result.native_attribution is not None:
+            attribution_status = "writer_disabled"
+            if native_attribution_module.NATIVE_ATTRIBUTION_WRITER_ENABLED:
+                try:
+                    native_attribution = validate_native_attribution(
+                        result.native_attribution
+                    )
+                    attribution_status = "exact"
+                except NativeAttributionError:
+                    attribution_status = "unavailable_invalid"
+            result = replace(
+                result,
+                native_attribution=native_attribution,
+                metadata={
+                    **result.metadata,
+                    "native_attribution_status": attribution_status,
+                },
+            )
         if result.status == "completed" and result.exit_code == 0:
             candidate_extractor = getattr(runtime_adapter, "response_candidate", None)
             candidate = (
@@ -843,6 +871,7 @@ def execute_launch_plan(
                         thread_id=plan.thread_id,
                         output_message_id=output_message_id,
                         completed_utc=stamp,
+                        native_attribution=native_attribution,
                         actor=actor,
                         lock_acquired=lock_acquired,
                     ),
@@ -863,6 +892,7 @@ def execute_launch_plan(
                         lock_acquired=lock_acquired,
                         response_candidate_status=response_candidate_status,
                         response_candidate_reason=response_candidate_reason,
+                        native_attribution=native_attribution,
                     ),
                     verify=verify,
                 )
@@ -900,6 +930,7 @@ def execute_launch_plan(
                     thread_id=plan.thread_id,
                     error_class=_error_class_for(result),
                     failed_utc=stamp,
+                    native_attribution=native_attribution,
                     actor=actor,
                     lock_acquired=lock_acquired,
                 ),
@@ -907,16 +938,17 @@ def execute_launch_plan(
             )
             release_reason = "failed"
 
-        _release_lease(
-            path,
-            lease_id=lease_id,
-            plan=plan,
-            reason=release_reason,
-            released_utc=stamp,
-            actor=actor,
-            lock_acquired=lock_acquired,
-            verify=verify,
-        )
+        if lease_acquired:
+            _release_lease(
+                path,
+                lease_id=lease_id,
+                plan=plan,
+                reason=release_reason,
+                released_utc=stamp,
+                actor=actor,
+                lock_acquired=lock_acquired,
+                verify=verify,
+            )
         if runtime_identity is not None:
             terminal_outcome = _instance_terminal_outcome(result, release_reason=release_reason)
             reconcile_instance_terminal_suffix(
@@ -932,6 +964,7 @@ def execute_launch_plan(
         _best_effort_fail_and_release(
             path,
             lease_id=lease_id,
+            lease_acquired=lease_acquired,
             plan=plan,
             failed_utc=stamp,
             actor=actor,
@@ -982,6 +1015,7 @@ def _best_effort_fail_and_release(
     events_path: Path,
     *,
     lease_id: str,
+    lease_acquired: bool,
     plan: RunPlan,
     failed_utc: str,
     actor: str,
@@ -1004,19 +1038,20 @@ def _best_effort_fail_and_release(
         )
     except Exception:
         pass
-    try:
-        _release_lease(
-            events_path,
-            lease_id=lease_id,
-            plan=plan,
-            reason="failed",
-            released_utc=failed_utc,
-            actor=actor,
-            lock_acquired=lock_acquired,
-            verify=verify,
-        )
-    except Exception:
-        pass
+    if lease_acquired:
+        try:
+            _release_lease(
+                events_path,
+                lease_id=lease_id,
+                plan=plan,
+                reason="failed",
+                released_utc=failed_utc,
+                actor=actor,
+                lock_acquired=lock_acquired,
+                verify=verify,
+            )
+        except Exception:
+            pass
 
 
 def _ensure_response_candidate_post_allowed(
@@ -1124,17 +1159,18 @@ def _append_and_verify(events_path: Path, append_fn, *, verify: VerifyFn) -> Non
 
 
 def _error_class_for(result: AgentLaunchResult) -> str:
+    prelaunch_failure_codes = {
+        "ParentDenial",
+        "RuntimeConfiguration",
+        "AuthenticationDrift",
+        "ProviderRejection",
+        "OutputPolicyRejection",
+        "ParentLoss",
+        "UnknownFailure",
+    }
     if result.status == "prelaunch_denied":
         code = str(result.metadata.get("failure_code") or "RuntimeConfiguration")
-        if code in {
-            "ParentDenial",
-            "RuntimeConfiguration",
-            "AuthenticationDrift",
-            "ProviderRejection",
-            "OutputPolicyRejection",
-            "ParentLoss",
-            "UnknownFailure",
-        }:
+        if code in prelaunch_failure_codes:
             return code
         return "RuntimeConfiguration"
     if result.status == "timeout":
@@ -1142,6 +1178,15 @@ def _error_class_for(result: AgentLaunchResult) -> str:
     if result.status == "launch_error":
         return "LaunchError"
     if result.status == "failed":
+        code = str(result.metadata.get("failure_code") or "")
+        if code in {
+            "RuntimeConfiguration",
+            "AuthenticationDrift",
+            "ProviderRejection",
+            "OutputPolicyRejection",
+            "UnknownFailure",
+        }:
+            return code
         return "AgentFailed"
     return "AgentError"
 
@@ -1517,16 +1562,6 @@ def _response_for_dispatch_run(records: list[dict], run_id: str) -> dict | None:
         ):
             return record
     return None
-
-
-def _dispatcher_instance_id(events_path: Path, *, actor: str) -> str:
-    selected = selected_agent_instance()
-    if not selected:
-        return ""
-    parent = resolve_agent_instance_from_records(read_event_records(events_path), selected)
-    if parent is None or parent.status != "active" or parent.participant != actor:
-        raise ValueError("AGENT_INSTANCE_DISPATCHER_BINDING_REQUIRED")
-    return parent.id
 
 
 def _instance_terminal_outcome(result: AgentLaunchResult, *, release_reason: str) -> str:

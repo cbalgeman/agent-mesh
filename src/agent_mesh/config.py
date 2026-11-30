@@ -25,6 +25,7 @@ STATE_SHARING_LOCAL_ONLY = "local-only"
 STATE_SHARING_GIT_SHARED = "git-shared"
 STATE_SHARING_CHOICES = (STATE_SHARING_LOCAL_ONLY, STATE_SHARING_GIT_SHARED)
 RUNTIME_CAPABILITY_CHOICES = ("repository", "tools", "network")
+RUNTIME_VERSION_POLICY_CHOICES = ("exact", "contract")
 REVIEW_ASSURANCE_ENFORCEMENT_CHOICES = ("advisory", "blocking")
 REVIEW_ASSURANCE_INDEPENDENCE_CHOICES = (
     "distinct_instance",
@@ -32,6 +33,7 @@ REVIEW_ASSURANCE_INDEPENDENCE_CHOICES = (
     "distinct_instance_and_context",
 )
 ADOPTION_CONTRACT_TARGET_CHOICES = ("agents", "claude")
+DECISION_INVARIANT_MARKDOWN_MODES = ("off", "separate_file", "managed_block")
 DEFAULT_CONTEXT_BUDGET_BYTES = 128 * 1024
 MAX_CONTEXT_BUDGET_BYTES = 64 * 1024 * 1024
 MAX_CONTEXT_BUDGET_PATHS = 32
@@ -139,6 +141,16 @@ class ContextBudgetConfig:
 
 
 @dataclass(frozen=True)
+class DecisionInvariantConfig:
+    """Optional projection for harnesses that cannot retrieve scoped rules."""
+
+    markdown_mode: str = "off"
+    selector_paths: tuple[str, ...] = ()
+    separate_path: str = "AGENT_RULES.generated.md"
+    managed_target: str | None = None
+
+
+@dataclass(frozen=True)
 class AdoptionConfig:
     """Persisted instruction targets selected by the repository owner."""
 
@@ -184,6 +196,10 @@ class RuntimeProfile:
     driver_protocol: str = ""
     driver_manifest: str = ""
     driver_manifest_sha256: str = ""
+    version_policy: str = "exact"
+    minimum_version: str = ""
+    blocked_versions: tuple[str, ...] = ()
+    governing_delivery: str = "off"
 
 
 @dataclass(frozen=True)
@@ -218,6 +234,9 @@ class AgentMeshConfig:
     decision_approval: DecisionApprovalConfig = field(default_factory=DecisionApprovalConfig)
     review_assurance: ReviewAssuranceConfig = field(default_factory=ReviewAssuranceConfig)
     context_budget: ContextBudgetConfig = field(default_factory=ContextBudgetConfig)
+    decision_invariants: DecisionInvariantConfig = field(
+        default_factory=DecisionInvariantConfig
+    )
     adoption: AdoptionConfig = field(default_factory=AdoptionConfig)
     adapters: dict[str, AdapterDeclaration] = field(default_factory=dict)
     runtime_profiles: dict[str, RuntimeProfile] = field(default_factory=dict)
@@ -385,7 +404,7 @@ def load_config(start: str | Path | None = None) -> AgentMeshConfig:
         data = tomllib.load(handle)
 
     schema_version = int(data.get("schema_version", 1))
-    if schema_version != 1:
+    if schema_version not in {1, 2}:
         raise ConfigError(f"unsupported config schema_version={schema_version}")
 
     project_data = _table(data.get("project", {}), "project")
@@ -686,6 +705,45 @@ def load_config(start: str | Path | None = None) -> AgentMeshConfig:
         ),
     )
 
+    invariant_data = _table(data.get("decision_invariants", {}), "decision_invariants")
+    invariant_markdown_mode = invariant_data.get("markdown_mode", "off")
+    if invariant_markdown_mode not in DECISION_INVARIANT_MARKDOWN_MODES:
+        raise ConfigError(
+            "decision_invariants.markdown_mode must be off, separate_file, or managed_block"
+        )
+    invariant_selector_paths = _context_budget_paths(
+        invariant_data.get("selector_paths", []),
+        "decision_invariants.selector_paths",
+        root_files_only=False,
+    )
+    separate_path = _context_budget_paths(
+        [invariant_data.get("separate_path", "AGENT_RULES.generated.md")],
+        "decision_invariants.separate_path",
+        root_files_only=True,
+    )[0]
+    raw_managed_target = invariant_data.get("managed_target")
+    managed_target = None
+    if raw_managed_target is not None and raw_managed_target != "":
+        managed_target = _context_budget_paths(
+            [raw_managed_target],
+            "decision_invariants.managed_target",
+            root_files_only=True,
+        )[0]
+    if invariant_markdown_mode != "off" and not invariant_selector_paths:
+        raise ConfigError(
+            "decision_invariants.selector_paths is required when Markdown projection is enabled"
+        )
+    if invariant_markdown_mode == "managed_block" and managed_target is None:
+        raise ConfigError(
+            "decision_invariants.managed_target is required for managed_block mode"
+        )
+    decision_invariants = DecisionInvariantConfig(
+        markdown_mode=invariant_markdown_mode,
+        selector_paths=invariant_selector_paths,
+        separate_path=separate_path,
+        managed_target=managed_target,
+    )
+
     adoption_data = _table(data.get("adoption", {}), "adoption")
     if "contract_targets" in adoption_data:
         contract_targets = tuple(
@@ -737,6 +795,7 @@ def load_config(start: str | Path | None = None) -> AgentMeshConfig:
         decision_approval=decision_approval,
         review_assurance=review_assurance,
         context_budget=context_budget,
+        decision_invariants=decision_invariants,
         adoption=adoption,
         adapters=adapters,
         runtime_profiles=runtime_profiles,
@@ -746,6 +805,7 @@ def load_config(start: str | Path | None = None) -> AgentMeshConfig:
 def default_config_text(
     *,
     participants: list[str] | None = None,
+    human_approvers: list[str] | None = None,
     default_sender: str = "human",
     default_recipient: str | None = None,
     state_sharing: str = STATE_SHARING_LOCAL_ONLY,
@@ -755,6 +815,23 @@ def default_config_text(
     store_id: str | None = None,
 ) -> str:
     people = participants or ["user", "agent"]
+    approval_section = ""
+    if human_approvers is not None:
+        if not human_approvers:
+            raise ConfigError("human approvers must contain at least one identity")
+        if len(set(human_approvers)) != len(human_approvers):
+            raise ConfigError("human approvers must not contain duplicates")
+        unknown_approvers = sorted(set(human_approvers) - set(people))
+        if unknown_approvers:
+            raise ConfigError(
+                "human approvers reference unknown participant(s): "
+                + ", ".join(unknown_approvers)
+            )
+        approval_section = (
+            "[decision_approval]\n"
+            f"human_approvers = {json.dumps(human_approvers)}\n"
+            "\n"
+        )
     recipient = default_recipient or ("agent" if "agent" in people else people[0])
     participants_json = json.dumps(people)
     sharing = _state_sharing(state_sharing, "version_control.state_sharing")
@@ -781,6 +858,7 @@ def default_config_text(
         "[agents]\n"
         f"participants = {participants_json}\n"
         "\n"
+        f"{approval_section}"
         "[features]\n"
         "hash_chain = true\n"
         "body_externalization = false\n"
@@ -833,6 +911,12 @@ def default_config_text(
         'instruction_paths = ["AGENTS.md", "CLAUDE.md", "MEMORY.md"]\n'
         'hook_sample_paths = ["AGENTS.md"]\n'
         'per_prompt_paths = []\n'
+        "\n"
+        "[decision_invariants]\n"
+        'markdown_mode = "off"\n'
+        'selector_paths = []\n'
+        'separate_path = "AGENT_RULES.generated.md"\n'
+        'managed_target = ""\n'
         "\n"
         "[dispatch]\n"
         "\n"
@@ -1425,7 +1509,6 @@ def _runtime_profiles(
         "provider",
         "adapter",
         "binary",
-        "version",
         "model",
         "durable_role",
         "role",
@@ -1448,6 +1531,41 @@ def _runtime_profiles(
             )
             for field_name in required_strings
         }
+        version_policy = _required_nonempty_string(
+            raw_profile.get("version_policy", "exact"),
+            f"dispatch.runtime_profiles.{name}.version_policy",
+        )
+        if version_policy not in RUNTIME_VERSION_POLICY_CHOICES:
+            raise ConfigError(
+                f"dispatch.runtime_profiles.{name}.version_policy must be exact or contract"
+            )
+        configured_version = str(raw_profile.get("version", "")).strip()
+        minimum_version = str(raw_profile.get("minimum_version", "")).strip()
+        blocked_versions = tuple(
+            _list_of_strings(
+                raw_profile.get("blocked_versions", []),
+                f"dispatch.runtime_profiles.{name}.blocked_versions",
+            )
+        )
+        if len(set(blocked_versions)) != len(blocked_versions):
+            raise ConfigError(
+                f"dispatch.runtime_profiles.{name}.blocked_versions must not contain duplicates"
+            )
+        if version_policy == "exact":
+            if not configured_version:
+                raise ConfigError(
+                    f"dispatch.runtime_profiles.{name}.version is required for exact policy"
+                )
+            if minimum_version:
+                raise ConfigError(
+                    f"dispatch.runtime_profiles.{name}.minimum_version is only valid for "
+                    "contract policy"
+                )
+        elif configured_version:
+            raise ConfigError(
+                f"dispatch.runtime_profiles.{name}.version must be omitted for contract policy; "
+                "use minimum_version for an optional compatibility floor"
+            )
         target = values["target"]
         if target not in participants:
             raise ConfigError(
@@ -1502,6 +1620,14 @@ def _runtime_profiles(
         enabled_value = raw_profile.get("enabled", False)
         if not isinstance(enabled_value, bool):
             raise ConfigError(f"dispatch.runtime_profiles.{name}.enabled must be a boolean")
+        governing_delivery = raw_profile.get("governing_delivery", "off")
+        if not isinstance(governing_delivery, str) or governing_delivery not in {
+            "off",
+            "required",
+        }:
+            raise ConfigError(
+                f"dispatch.runtime_profiles.{name}.governing_delivery must be off or required"
+            )
         resumable = raw_profile.get("resumable")
         concurrent_attachment = raw_profile.get("concurrent_attachment")
         if not isinstance(resumable, bool):
@@ -1596,7 +1722,7 @@ def _runtime_profiles(
             provider=values["provider"],
             adapter=values["adapter"],
             binary=values["binary"],
-            version=values["version"],
+            version=configured_version,
             model=values["model"],
             durable_role=values["durable_role"],
             role=values["role"],
@@ -1616,6 +1742,10 @@ def _runtime_profiles(
             driver_protocol=driver_protocol,
             driver_manifest=driver_manifest,
             driver_manifest_sha256=driver_manifest_sha256,
+            version_policy=version_policy,
+            minimum_version=minimum_version,
+            blocked_versions=blocked_versions,
+            governing_delivery=governing_delivery,
         )
         profiles[name] = profile
     return profiles

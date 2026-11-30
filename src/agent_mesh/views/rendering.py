@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,7 +17,9 @@ from agent_mesh.core.decision_schema import (
     decision_review_progress,
     normalize_decision_review_policy,
 )
+from agent_mesh.core.decision_invariants import build_invariant_projection
 from agent_mesh.message_packet import public_message_recipients, public_message_sender
+from agent_mesh.store.read_model import open_read_model
 from agent_mesh.store.sqlite import body_from_message_row, connect, initialize_schema, json_loads
 
 
@@ -26,6 +30,18 @@ class RenderedView:
     sha256_after: str
 
 
+class InvariantCompatibilityViewError(RuntimeError):
+    """Raised when an opted-in generated rules target cannot be updated safely."""
+
+
+_RULES_START_RE = re.compile(
+    r"^<!-- agent-mesh current rules: start version=1 "
+    r"selector=([0-9a-f]{64}) projection=([0-9a-f]{64}) event_seq=([0-9]+) -->$",
+    re.MULTILINE,
+)
+_RULES_END = "<!-- agent-mesh current rules: end -->"
+
+
 def render_all(config: AgentMeshConfig) -> list[RenderedView]:
     ensure_project_dirs(config)
     rendered: list[RenderedView] = []
@@ -34,7 +50,161 @@ def render_all(config: AgentMeshConfig) -> list[RenderedView]:
     rendered.append(render_log(config))
     rendered.extend(render_archive(config))
     rendered.extend(render_decisions(config))
+    rendered.extend(render_invariant_compatibility_view(config))
     return rendered
+
+
+def render_invariant_compatibility_view(config: AgentMeshConfig) -> list[RenderedView]:
+    """Render only the explicit, package-owned Markdown rules projection."""
+
+    settings = config.decision_invariants
+    if settings.markdown_mode == "off":
+        return []
+    with open_read_model(config) as snapshot:
+        projection = build_invariant_projection(
+            config,
+            snapshot,
+            paths=settings.selector_paths,
+        )
+    if projection.get("complete") is not True:
+        raise InvariantCompatibilityViewError(
+            "current rules are incomplete: " + "; ".join(projection.get("warnings", []))
+        )
+    cursor = projection["freshness"]["cursor"]
+    selector_sha = str(cursor["selector_sha256"])
+    projection_sha = str(cursor["projection_sha256"])
+    event_seq = int(cursor["event_seq"])
+    start = (
+        "<!-- agent-mesh current rules: start version=1 "
+        f"selector={selector_sha} projection={projection_sha} event_seq={event_seq} -->"
+    )
+    lines = [
+        start,
+        "## Agent Mesh current rules",
+        "",
+        "Generated read-only compatibility view. Canonical authority remains in Agent Mesh.",
+        "",
+    ]
+    for item in projection["items"]:
+        logical = item["logical_identity"]
+        lines.append(
+            f"- `{logical['decision_human_id']}:{logical['invariant_id']}` "
+            f"[{item['tier']}; {item['effective_enforcement']}]: {item['rule']}"
+        )
+        lines.append(
+            f"  - revision `{item['decision_revision_sha256']}`; item `{item['item_sha256']}`"
+        )
+        for pin in item["pinned_by"]:
+            lines.append(
+                f"  - pin `{pin['kind']}` `{pin['canonical_identifier']}` ({pin['resolution']})"
+            )
+    if not projection["items"]:
+        lines.append("- _No authoritative structured rules match the configured paths._")
+    lines.extend(["", _RULES_END])
+    block = "\n".join(lines)
+
+    relative = (
+        settings.separate_path
+        if settings.markdown_mode == "separate_file"
+        else str(settings.managed_target)
+    )
+    target = config.project_root / relative
+    existing = _safe_existing_rules_target(target)
+    match = _owned_rules_block(existing)
+    if match is not None and match[3] == projection_sha and match[2] == selector_sha:
+        digest = hashlib.sha256(existing.encode("utf-8")).hexdigest()
+        return [RenderedView(target=target, sha256_before=digest, sha256_after=digest)]
+    if settings.markdown_mode == "separate_file":
+        if existing and match is None:
+            raise InvariantCompatibilityViewError(
+                f"refusing to overwrite non-Agent-Mesh rules file: {relative}"
+            )
+        text = "# Agent Mesh current rules\n\n" + block + "\n"
+    else:
+        if not existing:
+            raise InvariantCompatibilityViewError(
+                f"managed rules target does not exist: {relative}"
+            )
+        if match is None:
+            text = existing.rstrip() + "\n\n" + block + "\n"
+        else:
+            text = existing[: match[0]].rstrip() + "\n\n" + block
+            suffix = existing[match[1] :].lstrip("\n")
+            if suffix:
+                text += "\n\n" + suffix
+            if not text.endswith("\n"):
+                text += "\n"
+    return [_write_one(target, text)]
+
+
+def _safe_existing_rules_target(target: Path) -> str:
+    try:
+        metadata = target.lstat()
+    except FileNotFoundError:
+        return ""
+    if not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
+        raise InvariantCompatibilityViewError(
+            f"generated rules target is not a regular no-follow file: {target.name}"
+        )
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow:
+        raise InvariantCompatibilityViewError(
+            "platform cannot safely open the generated rules target without following links"
+        )
+    if metadata.st_size > 2 * 1024 * 1024:
+        raise InvariantCompatibilityViewError("generated rules target exceeds 2 MiB")
+    descriptor = -1
+    try:
+        descriptor = os.open(target, os.O_RDONLY | no_follow | getattr(os, "O_CLOEXEC", 0))
+        opened = os.fstat(descriptor)
+        chunks: list[bytes] = []
+        remaining = 2 * 1024 * 1024 + 1
+        while remaining:
+            chunk = os.read(descriptor, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        after = target.lstat()
+        def identity(value):
+            return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+        if identity(metadata) != identity(opened) or identity(opened) != identity(after):
+            raise InvariantCompatibilityViewError(
+                "generated rules target changed while being read"
+            )
+        if len(data) > 2 * 1024 * 1024:
+            raise InvariantCompatibilityViewError("generated rules target exceeds 2 MiB")
+        return data.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InvariantCompatibilityViewError(
+            f"generated rules target cannot be read safely: {target.name}"
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _owned_rules_block(text: str) -> tuple[int, int, str, str] | None:
+    starts = list(_RULES_START_RE.finditer(text))
+    end_count = text.count(_RULES_END)
+    if not starts and end_count == 0:
+        return None
+    if len(starts) != 1 or end_count != 1:
+        raise InvariantCompatibilityViewError(
+            "generated rules target has malformed or ambiguous Agent Mesh markers"
+        )
+    end_start = text.find(_RULES_END, starts[0].end())
+    if end_start < 0:
+        raise InvariantCompatibilityViewError(
+            "generated rules target has malformed or ambiguous Agent Mesh markers"
+        )
+    return (
+        starts[0].start(),
+        end_start + len(_RULES_END),
+        starts[0].group(1),
+        starts[0].group(2),
+    )
 
 
 def render_inbox(config: AgentMeshConfig) -> RenderedView:
@@ -256,6 +426,34 @@ def render_decisions(config: AgentMeshConfig) -> list[RenderedView]:
                     parts.append(f"- evidence {item['evidence_kind']}: {item['ref_value']}")
             else:
                 parts.append("- _No evidence._")
+            parts.extend(["", "## Structured invariants"])
+            invariant_rows = conn.execute(
+                "SELECT invariant_id, invariant_json FROM decision_invariants "
+                "WHERE dec_ulid=? ORDER BY ordinal, invariant_id",
+                (row["dec_ulid"],),
+            ).fetchall()
+            if invariant_rows:
+                for item in invariant_rows:
+                    invariant = json_loads(item["invariant_json"], {})
+                    parts.append(
+                        f"- `{item['invariant_id']}`: {invariant.get('rule', '')}"
+                    )
+                    for pin in invariant.get("pinned_by", []):
+                        if isinstance(pin, dict):
+                            parts.append(
+                                "  - pin: `"
+                                + str(pin.get("kind") or "unknown")
+                                + "` `"
+                                + json.dumps(
+                                    pin,
+                                    ensure_ascii=False,
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                )
+                                + "`"
+                            )
+            else:
+                parts.append("- _No structured invariants._")
             parts.extend(["", "## Review Policy"])
             review_policy = normalize_decision_review_policy(
                 meta.get("review_policy", {}), allow_extensions=True

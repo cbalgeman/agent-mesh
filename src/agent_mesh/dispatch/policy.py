@@ -58,6 +58,10 @@ def build_dispatch_policy(
 ) -> DispatchPolicySnapshot:
     """Resolve one request response slot and return its immutable policy payload."""
 
+    if profile.governing_delivery != "off":
+        raise DispatchPolicyError(
+            "ROUTE_UNSUPPORTED: dispatch.v1 cannot freeze a required governing-delivery profile"
+        )
     request = conn.execute(
         "SELECT thread_id, recipients_json, recipient_instance_ids_json, meta_json "
         "FROM messages WHERE id=? AND kind='request'",

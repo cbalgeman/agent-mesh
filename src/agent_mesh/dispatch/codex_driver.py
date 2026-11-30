@@ -6,19 +6,60 @@ import json
 import secrets
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 
 from agent_mesh.adapters.base import AdapterSpec
 from agent_mesh.config import RuntimeProfile
 
 from .adapters import AgentRuntimeAdapter
-from .runtime import SUPPORTED_CODEX_APP_SERVER_VERSIONS, CodexCliRuntimeAdapter
+from .runtime import CodexCliRuntimeAdapter
 from .runtime_registry import (
     CommandRunner,
     RuntimeAdapterDriver,
     RuntimeDriverContext,
     RuntimePreflightCheck,
 )
+from .versioning import runtime_version_check
+
+
+MAX_CODEX_SCHEMA_BYTES = 1024 * 1024
+_CODEX_APP_SERVER_SCHEMA_REQUIREMENTS = {
+    "v1/InitializeParams.json": frozenset({"clientInfo", "capabilities"}),
+    "v2/ThreadStartParams.json": frozenset(
+        {
+            "cwd",
+            "model",
+            "modelProvider",
+            "sandbox",
+            "approvalPolicy",
+            "dynamicTools",
+            "environments",
+            "config",
+            "ephemeral",
+        }
+    ),
+    "v2/ThreadResumeParams.json": frozenset(
+        {
+            "threadId",
+            "cwd",
+            "model",
+            "modelProvider",
+            "sandbox",
+            "approvalPolicy",
+            "config",
+            "excludeTurns",
+        }
+    ),
+    "v2/ThreadListParams.json": frozenset(
+        {"cwd", "limit", "sortKey", "sortDirection", "sourceKinds", "useStateDbOnly", "cursor"}
+    ),
+    "v2/ThreadTurnsListParams.json": frozenset(
+        {"threadId", "limit", "sortDirection", "itemsView", "cursor"}
+    ),
+    "v2/ThreadDeleteParams.json": frozenset({"threadId"}),
+    "v2/TurnStartParams.json": frozenset({"threadId", "input", "clientUserMessageId"}),
+}
 
 
 def _codex_preflight(
@@ -36,7 +77,7 @@ def _codex_preflight(
         environment=environment,
     )
     observed_version = _codex_version(version)
-    version_ok = observed_version == profile.version
+    version_check = runtime_version_check(profile, observed_version)
 
     models = _run(
         runner,
@@ -90,17 +131,26 @@ def _codex_preflight(
         supported_capabilities.add("network")
     missing_capabilities = sorted(set(profile.required_capabilities) - supported_capabilities)
     capabilities_ok = not missing_capabilities
-    # Run a real command through Codex's own sandbox without a model turn.  A
-    # successful read/write probe positively observes both repository access
-    # and subprocess execution at the child boundary; help text remains only
-    # declaration evidence.
-    sandbox_probe_ok = _codex_sandbox_capability_probe(
-        profile,
-        binary_path=binary_path,
-        project_root=project_root,
-        environment=environment,
-        runner=runner,
+    # A capability proof is valid only for the launch path that will consume
+    # it.  One-shot profiles execute through Codex's sandbox command, so this
+    # no-model probe observes repository and tool access at their child
+    # boundary.  Resumable profiles launch through app-server instead; until a
+    # no-model app-server probe exists, reusing the sandbox result would turn a
+    # different executable path into false effective-capability evidence.
+    launch_path_unverified = (
+        set(profile.required_capabilities) & {"repository", "tools"}
+        if profile.resumable
+        else set()
     )
+    sandbox_probe_ok = False
+    if not profile.resumable:
+        sandbox_probe_ok = _codex_sandbox_capability_probe(
+            profile,
+            binary_path=binary_path,
+            project_root=project_root,
+            environment=environment,
+            runner=runner,
+        )
     effective_capabilities: set[str] = set()
     if sandbox_probe_ok:
         effective_capabilities.update({"repository", "tools"})
@@ -115,7 +165,9 @@ def _codex_preflight(
     missing_effective = sorted(
         set(profile.required_capabilities) - effective_capabilities
     )
+    failed_effective = sorted(set(missing_effective) - launch_path_unverified)
     effective_capabilities_ok = not missing_effective
+    effective_capabilities_evaluated = not launch_path_unverified or bool(failed_effective)
 
     permission_ok = (
         profile.permission_mode in {"read-only", "workspace-write"}
@@ -123,13 +175,10 @@ def _codex_preflight(
     )
     checks = [
         RuntimePreflightCheck(
-            "version",
-            version_ok,
-            (
-                f"verified codex-cli {profile.version}"
-                if version_ok
-                else f"expected {profile.version}; observed {observed_version or 'unavailable'}"
-            ),
+            version_check.name,
+            version_check.passed,
+            version_check.detail,
+            observed_value=version_check.observed_value,
         ),
         RuntimePreflightCheck(
             "model",
@@ -173,9 +222,21 @@ def _codex_preflight(
                 "bounded no-model driver probe positively observed "
                 + ", ".join(profile.required_capabilities)
                 if effective_capabilities_ok
-                else "effective capability not positively observed: "
-                + ", ".join(missing_effective)
+                else (
+                    "effective capability probe failed: " + ", ".join(failed_effective) + "; "
+                    if failed_effective
+                    else ""
+                )
+                + (
+                    "resumable Codex app-server launch-path evidence is unavailable for: "
+                    + ", ".join(sorted(launch_path_unverified))
+                    + "; ordinary Codex sandbox proof is one-shot only"
+                    if launch_path_unverified
+                    else "effective capability not positively observed: "
+                    + ", ".join(missing_effective)
+                )
             ),
+            evaluated=effective_capabilities_evaluated,
         ),
         *[
             RuntimePreflightCheck(
@@ -185,7 +246,11 @@ def _codex_preflight(
                     capability,
                     observed=capability in effective_capabilities,
                     configuration_invalid=configuration_invalid,
+                    resumable_launch_path_unverified=(
+                        capability in launch_path_unverified
+                    ),
                 ),
+                evaluated=capability not in launch_path_unverified,
             )
             for capability in profile.required_capabilities
         ],
@@ -211,27 +276,103 @@ def _codex_preflight(
             if app_server_help is not None and app_server_help.returncode == 0
             else ""
         )
+        schema_ok = _codex_app_server_schema_probe(
+            binary_path=binary_path,
+            project_root=project_root,
+            environment=environment,
+            runner=runner,
+        )
         resume_ok = (
-            profile.version in SUPPORTED_CODEX_APP_SERVER_VERSIONS
-            and profile.session_identity_mode == "exact"
+            profile.session_identity_mode == "exact"
             and profile.terminal_observation == "provider"
             and not profile.concurrent_attachment
             and "--stdio" in app_server_text
             and "--strict-config" in app_server_text
             and "--config <key=value>" in app_server_text
+            and schema_ok
         )
         checks.append(
             RuntimePreflightCheck(
                 "provider_session_resume",
                 resume_ok,
                 (
-                    "verified exact provider-session transport over bounded app-server stdio"
+                    "verified required app-server command and JSON-schema contract"
                     if resume_ok
-                    else "could not verify exact resumable app-server transport"
+                    else "could not verify the required resumable app-server contract"
                 ),
             )
         )
     return checks
+
+
+def _codex_app_server_schema_probe(
+    *,
+    binary_path: Path,
+    project_root: Path,
+    environment: dict[str, str],
+    runner: CommandRunner,
+) -> bool:
+    """Generate and inspect the provider's schema without issuing a model turn."""
+
+    with tempfile.TemporaryDirectory(prefix="agent-mesh-codex-schema-") as directory:
+        output = Path(directory)
+        result = _run(
+            runner,
+            [
+                str(binary_path),
+                "app-server",
+                "generate-json-schema",
+                "--experimental",
+                "--out",
+                str(output),
+            ],
+            cwd=project_root,
+            environment=environment,
+        )
+        if result is None or result.returncode != 0:
+            return False
+        return all(
+            _schema_contains_properties(output / relative_path, required)
+            for relative_path, required in _CODEX_APP_SERVER_SCHEMA_REQUIREMENTS.items()
+        ) and _schema_definition_contains_properties(
+            output / "v1/InitializeParams.json",
+            "InitializeCapabilities",
+            frozenset({"experimentalApi"}),
+        )
+
+
+def _schema_contains_properties(path: Path, required: frozenset[str]) -> bool:
+    value = _read_bounded_schema(path)
+    if not isinstance(value, dict):
+        return False
+    properties = value.get("properties")
+    return isinstance(properties, dict) and required.issubset(properties)
+
+
+def _schema_definition_contains_properties(
+    path: Path,
+    definition_name: str,
+    required: frozenset[str],
+) -> bool:
+    value = _read_bounded_schema(path)
+    if not isinstance(value, dict):
+        return False
+    definitions = value.get("definitions")
+    definition = definitions.get(definition_name) if isinstance(definitions, dict) else None
+    properties = definition.get("properties") if isinstance(definition, dict) else None
+    return isinstance(properties, dict) and required.issubset(properties)
+
+
+def _read_bounded_schema(path: Path) -> object | None:
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_CODEX_SCHEMA_BYTES:
+            return None
+        raw = path.read_bytes()
+        if len(raw) > MAX_CODEX_SCHEMA_BYTES:
+            return None
+        return json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return None
 
 
 def _codex_sandbox_capability_probe(
@@ -358,7 +499,13 @@ def _effective_capability_detail(
     *,
     observed: bool,
     configuration_invalid: bool = False,
+    resumable_launch_path_unverified: bool = False,
 ) -> str:
+    if resumable_launch_path_unverified:
+        return (
+            "resumable Codex app-server launch-path evidence is unavailable for "
+            f"{capability}; ordinary Codex sandbox proof is one-shot only"
+        )
     if not observed and configuration_invalid and capability in {"repository", "tools"}:
         return _codex_configuration_guidance()
     if capability == "network":
@@ -387,10 +534,10 @@ def _build_codex_adapter(
         AdapterSpec(
             name=profile.name,
             domain="agent_runtime",
-            privacy_class="project_private",
+            privacy_class=CODEX_CLI_DRIVER.content_privacy_class,
             options={
                 "binary": str(runtime_binary),
-                "version": profile.version,
+                "version": context.observed_version or profile.version,
                 "model": profile.model,
                 "participant": profile.target,
                 "provider": profile.provider,
@@ -464,6 +611,7 @@ CODEX_CLI_DRIVER = RuntimeAdapterDriver(
     providers=frozenset({"openai"}),
     preflight=_codex_preflight,
     factory=_build_codex_adapter,
+    content_privacy_class="project_private",
     lifecycle_modes=frozenset(
         {
             ("none", False, False, "process"),
