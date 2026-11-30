@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, TypedDict
 
 from agent_mesh.core.lock import acquire
-from agent_mesh.document_viewer import _local_component
+from agent_mesh.document_viewer import _selected_child
 from agent_mesh.project_registry import LibraryProjectMember, ProjectRegistryError, RegisteredProject
 
 
@@ -145,6 +145,29 @@ def account_home() -> Path:
         return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
     except (ImportError, KeyError, OSError) as exc:
         raise DocumentLibraryError(f"could not resolve the operating-system account home: {exc}") from exc
+
+
+def _library_selection_path(path: str | Path, *, invalid: str) -> Path:
+    """Resolve home shorthand without applying filesystem expansion to a request path."""
+    selected = Path(path)
+    parts = selected.parts
+    if parts and parts[0].startswith("~"):
+        shorthand, *relative = parts
+        try:
+            if shorthand == "~":
+                base = Path.home()
+            else:
+                import pwd
+
+                base = Path(pwd.getpwnam(shorthand[1:]).pw_dir)
+        except (ImportError, KeyError, RuntimeError):
+            raise DocumentLibraryError(invalid) from None
+        # The account lookup supplies the anchor. Its suffix consists of the
+        # lexical components of the selection and is checked below.
+        selected = base.joinpath(*relative)
+    if not selected.is_absolute() or any(part in {"", ".", ".."} for part in selected.parts[1:]):
+        raise DocumentLibraryError(invalid)
+    return selected if selected.anchor != "//" else Path("/", *selected.parts[1:])
 
 
 def document_library_root(authority_root: Path | None = None) -> Path:
@@ -293,10 +316,9 @@ def preview_root_authorization(
         raise DocumentLibraryError(
             "agent query requires a separate per-root authorization after the root is added"
         )
-    requested = Path(path).expanduser()
-    if not requested.is_absolute() or any(part in {"", ".", ".."} for part in requested.parts[1:]):
-        raise DocumentLibraryError("Library root must be one explicit absolute directory path")
-    resolved = requested if requested.anchor != "//" else Path("/", *requested.parts[1:])
+    resolved = _library_selection_path(
+        path, invalid="Library root must be one explicit absolute directory path",
+    )
     root_stat = _reject_symlink_components(resolved)
     if not stat.S_ISDIR(root_stat.st_mode):
         raise DocumentLibraryError("Library root must be a directory")
@@ -1315,12 +1337,9 @@ def open_document_path(
 ) -> dict[str, Any]:
     """Admit one explicit human-selected file beneath current browse authority."""
 
-    requested = Path(path).expanduser()
-    if not requested.is_absolute() or any(
-        part in {"", ".", ".."} for part in requested.parts[1:]
-    ):
-        raise DocumentLibraryError("Open document requires one explicit absolute file path")
-    resolved = requested if requested.anchor != "//" else Path("/", *requested.parts[1:])
+    resolved = _library_selection_path(
+        path, invalid="Open document requires one explicit absolute file path",
+    )
     _reject_symlink_components(resolved, document_path=True)
     if resolved.suffix.casefold() not in SUPPORTED_SUFFIXES:
         raise DocumentLibraryError(
@@ -4038,6 +4057,7 @@ def _open_beneath_fd(root_fd: int, relative: str, *, directory: bool) -> int:
         os.close(current_fd)
         raise DocumentLibraryError("document path is empty")
     try:
+        parent_prefix = "/"  # Lexical root is the held root_fd.
         for index, part in enumerate(parts):
             final = index == len(parts) - 1
             flags = os.O_RDONLY | nofollow
@@ -4045,7 +4065,8 @@ def _open_beneath_fd(root_fd: int, relative: str, *, directory: bool) -> int:
                 flags |= directory_flag
             else:
                 flags |= getattr(os, "O_NONBLOCK", 0)
-            next_fd = os.open(_local_component(part), flags, dir_fd=current_fd)
+            name, parent_prefix = _selected_child(parent_prefix, part)
+            next_fd = os.open(name, flags, dir_fd=current_fd)
             os.close(current_fd)
             current_fd = next_fd
         return current_fd
@@ -4112,11 +4133,10 @@ def _reject_symlink_components(
     path: Path, *, document_path: bool = False,
 ) -> os.stat_result:
     """Inspect exact local metadata with no ancestor lookup through a symlink."""
-    absolute = path.expanduser().absolute()
-    current = Path(absolute.anchor)
+    current = Path(path.anchor)
     nofollow = getattr(os, "O_NOFOLLOW", None)
     directory = getattr(os, "O_DIRECTORY", None)
-    if nofollow is None or directory is None or absolute.anchor not in {"/", "//"}:
+    if nofollow is None or directory is None or path.anchor not in {"/", "//"}:
         raise DocumentLibraryError("Safe local Library access is unavailable on this platform")
     # Prefer traversal without directory listing access. The read-only
     # fallback is for platforms that expose neither search descriptor.
@@ -4126,9 +4146,10 @@ def _reject_symlink_components(
     try:
         parent_fd = os.open("/", flags)
         item_stat = os.fstat(parent_fd)
-        parts = absolute.parts[1:]
+        parts = path.parts[1:]
+        parent_prefix = "/"
         for index, part in enumerate(parts):
-            name = _local_component(part)
+            name, parent_prefix = _selected_child(parent_prefix, part)
             current /= name
             item_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             if stat.S_ISLNK(item_stat.st_mode):
