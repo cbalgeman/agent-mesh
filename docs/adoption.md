@@ -1,6 +1,6 @@
 # Agent Adoption Instructions
 
-## Moving from v0.4.2 to v0.5.0
+## Moving from v0.4.2 to v0.5.1
 
 Imagine an agent stops on Friday because a release needs your decision. On
 Monday you open **Needs You**, read the question and its evidence, and answer.
@@ -16,12 +16,12 @@ to see what actually happened.
 | Understanding why an agent acted | **Current Rules** shows applicable approved rules. **Decisions & rulings** distinguishes an agent's recommendation from your approval. A proposal can wait for your decision while unrelated work continues. |
 | Managing model usage | Browsing Workbench and saving or reading a handoff make no model call. An agent spends tokens composing a summary or reading it into a model session. A default resume packet is limited to 12,000 bytes, about 3,000 estimated tokens. An explicit dispatch, retry, or supported wake can start another model turn. Wakes start off with zero budget. Use `agent-mesh doctor --context-budget` for a local context estimate. Actual usage comes from your provider. |
 
-**Upgrade an existing project after v0.5.0 is published**
+**Upgrade an existing project after v0.5.1 is available on PyPI**
 
 1. Have your agent back up the project's `.agent-mesh/` and identify every CLI,
    hook, and Workbench service that reads it. If a service is shared, include
    the other projects it serves in the compatibility check.
-2. Have the agent verify v0.5.0 against a private copy first. It should report
+2. Have the agent verify v0.5.1 against a private copy first. It should report
    the chain check, whether normal project views open, and which installed
    programs must change together. Keep a compatible v0.5 reader for recovery.
    Once the project writes new event types, an older v0.4.2 reader cannot
@@ -40,14 +40,13 @@ to see what actually happened.
 **Give this to your agent**
 
 > I already use Agent Mesh v0.4.2 in this repository. Prepare an in-place
-> upgrade to the released v0.5.0 using the steps above. Show me the backup,
+> upgrade to the released v0.5.1 using the steps above. Show me the backup,
 > the compatibility result, and what will change in my agent instructions.
 > Preserve my project history, sharing settings, and existing instructions
 > outside the managed block. Ask me who should receive direct asks and whether
 > I want any model wakes. Show me one ask and one resumed handoff afterward.
 
 [Runtime checks and commands](#match-cli-and-workbench-runtimes) ·
-[Release upgrade checklist](../CHANGELOG.md#upgrade-steps) ·
 [Handoff behavior and size limits](domains/handoffs.md)
 
 ## Adding Agent Mesh to a new project
@@ -92,7 +91,7 @@ If the human gives you only the repository path or URL, treat this as the task:
 
 ```text
 Add Agent Mesh to my target repository. Install the published
-`my-agent-mesh==0.5.0` package from PyPI once available. Read the official README
+`my-agent-mesh==0.5.1` package from PyPI once available. Read the official README
 and adoption, configuration, privacy, and migration docs from
 https://github.com/cbalgeman/agent-mesh/tree/main. Those
 documents are not bundled in the installed wheel. Inspect my target repo;
@@ -345,7 +344,7 @@ never reassigned.
    - which human identities—not agent participants—may directly approve
      decisions.
 6. Ask the human only for choices that cannot be inferred; then wait for the human's response before implementing the setup.
-7. Install the published v0.5.0 package as shown in
+7. Install the published v0.5.1 package as shown in
    [Fresh Setup Commands](#fresh-setup-commands), then check both CLI versions.
    Run `agent-mesh doctor` after adoption. Its output distinguishes editable
    working-tree code from an installed
@@ -502,12 +501,12 @@ direct human authorization.
 
 ## Fresh Setup Commands
 
-Once v0.5.0 is available on PyPI, install it in the Python environment your agent
+Once v0.5.1 is available on PyPI, install it in the Python environment your agent
 will use. From the target repository, replace the example identities with the
-values agreed for the project. Both version commands should report `0.5.0`.
+values agreed for the project. Both version commands should report `0.5.1`.
 
 ```bash
-python -m pip install "my-agent-mesh==0.5.0"
+python -m pip install "my-agent-mesh==0.5.1"
 agent-mesh --version
 agent-q --version
 agent-mesh init \
