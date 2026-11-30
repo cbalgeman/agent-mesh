@@ -5,6 +5,13 @@ pre-1.0, so minor releases may change command or storage contracts.
 
 ## [0.5.0] - 2026-11-29
 
+If you use several agent chats, v0.5.0 gives you two places to resume work.
+Open **Needs You** to answer a question in its project context. When you start
+another agent session, it can read the last handoff to see what was verified,
+what is waiting on you, and where to continue. You can leave the project and
+return without reconstructing every conversation.
+[Move an existing v0.4.2 project to v0.5.0](docs/adoption.md#moving-from-v042-to-v050).
+
 Portable distribution scope: stdlib core, Attention, and document evidence are
 included. Native Library count admission is disabled; selected counts requiring
 the helper return incomplete. No native helper or build-on-request is shipped.

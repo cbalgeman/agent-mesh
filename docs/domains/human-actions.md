@@ -224,11 +224,8 @@ selectors do not expand visibility. Private or missing source data is omitted,
 and only withdraw is offered in that case. New writes require an automatic
 finite installed-reader fixture proof and a managed service ownership lease;
 these technical checks cannot be overridden by agent or human request flags.
-Human acceptance of D047 does not establish installed-reader compatibility or
-live maintenance readiness; both remain separate deployment checks. The
-[2026-10-24 local acceptance report](../reviews/2026-10-24-curator-runtime-diagnosis/independent-current-runtime-acceptance.md)
-records one installation's bounded technical-readiness evidence, not readiness
-on other machines or sustained queue upkeep.
+Verify reader compatibility on the installation that will perform maintenance.
+Sustained queue upkeep also depends on the configured curator running.
 
 **Do not wake** is the default. Starting or resuming an idle model is unavailable
 unless an installed runtime adapter reports the addressed-instance wake

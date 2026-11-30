@@ -1,5 +1,57 @@
 # Agent Adoption Instructions
 
+## Moving from v0.4.2 to v0.5.0
+
+Imagine an agent stops on Friday because a release needs your decision. On
+Monday you open **Needs You**, read the question and its evidence, and answer.
+When an agent resumes, it can read the saved handoff, check your answer, and
+continue from the last verified step. Saving your answer and starting another
+agent run are separate steps. Check **Work → Monitor** or the linked result
+to see what actually happened.
+
+| In your workflow | What changes |
+|---|---|
+| Finding your next decision | Enable direct asks for your chosen recipients. Start in **Needs You** and switch to **Registered projects** for a wider view. Attention orders human requests separately from backlog priority. A curator can help organize the queue. You still make the decision. |
+| Changing chats or agents | The updated project instructions ask agents to keep their owned backlog item current, save a short handoff at a meaningful stopping point, and read it when starting fresh or recovering context. If linked evidence changed, the next agent checks it before proceeding. You can inspect the same checkpoint under **More → Handoffs**. |
+| Understanding why an agent acted | **Current Rules** shows applicable approved rules. **Decisions & rulings** distinguishes an agent's recommendation from your approval. A proposal can wait for your decision while unrelated work continues. |
+| Managing model usage | Browsing Workbench and saving or reading a handoff make no model call. An agent spends tokens composing a summary or reading it into a model session. A default resume packet is limited to 12,000 bytes, about 3,000 estimated tokens. An explicit dispatch, retry, or supported wake can start another model turn. Wakes start off with zero budget. Use `agent-mesh doctor --context-budget` for a local context estimate. Actual usage comes from your provider. |
+
+**Upgrade an existing project after v0.5.0 is published**
+
+1. Have your agent back up the project's `.agent-mesh/` and identify every CLI,
+   hook, and Workbench service that reads it. If a service is shared, include
+   the other projects it serves in the compatibility check.
+2. Have the agent verify v0.5.0 against a private copy first. It should report
+   the chain check, whether normal project views open, and which installed
+   programs must change together. Keep a compatible v0.5 reader for recovery.
+   Once the project writes new event types, an older v0.4.2 reader cannot
+   safely take over.
+3. After those checks pass, upgrade the intended environment, refresh the
+   managed project instructions and service as needed, and verify the actual
+   CLI and Workbench can read your history. If the project still uses legacy
+   approval settings, confirm which people may approve decisions.
+4. Choose whether to enable direct asks in **Settings → Needs You**. Start
+   with one recipient and leave wake off if you want to control when paid or
+   quota-limited model work starts. Try one ordinary ask and answer, then have
+   a fresh agent resume the linked work. Existing evidence-bearing asks in the
+   portable build support viewing their evidence. Creating or revising those
+   asks and submitting new ordinary answers to them are disabled.
+
+**Give this to your agent**
+
+> I already use Agent Mesh v0.4.2 in this repository. Prepare an in-place
+> upgrade to the released v0.5.0 using the steps above. Show me the backup,
+> the compatibility result, and what will change in my agent instructions.
+> Preserve my project history, sharing settings, and existing instructions
+> outside the managed block. Ask me who should receive direct asks and whether
+> I want any model wakes. Show me one ask and one resumed handoff afterward.
+
+[Runtime checks and commands](#match-cli-and-workbench-runtimes) ·
+[Release upgrade checklist](../CHANGELOG.md#upgrade-steps) ·
+[Handoff behavior and size limits](domains/handoffs.md)
+
+## Adding Agent Mesh to a new project
+
 This file is for the coding agent that is adding `agent-mesh` to a target
 repository. Do not require the human to read these docs. Use this repository as
 the source of truth, inspect the target repository yourself, and ask the human

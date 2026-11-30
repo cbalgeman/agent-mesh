@@ -5,6 +5,12 @@ on a software project. It turns important requests, decisions, backlog items,
 handoffs, and results into a durable, project-local history that survives chat
 boundaries and changes of agent.
 
+**Already using v0.4.2?** When you return to a project, you can see which
+questions need your answer and let the next agent pick up where the last one
+stopped. The [upgrade guide for existing users](docs/adoption.md#moving-from-v042-to-v050)
+explains what changes in your day, which features you turn on, and when agent
+work can use model tokens.
+
 ## Why adopt it?
 
 AI-assisted work easily becomes scattered across chat windows, agents, and

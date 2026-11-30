@@ -1121,7 +1121,11 @@ def test_privacy_defaults_and_git_shared_allowlist(
     )
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     normalized_readme = " ".join(readme.split())
-    assert "Development provenance is tracked by decision `D008`" in normalized_readme
+    assert (
+        "no automatic redaction, deletion, retention enforcement, or privacy-reviewed export command"
+        in normalized_readme
+    )
+    assert "Do not record credentials or unnecessary personal information." in normalized_readme
     assert "Unregistration removes machine-local Workbench information" in normalized_readme
     assert "projects unregister` CLI has no non-interactive bypass" in normalized_readme
     assert "agents must not invoke lower-level registry writers" in normalized_readme
@@ -1165,11 +1169,17 @@ def test_supervised_workbench_restart_public_contract_is_bounded_and_truthful() 
     assert "service repair" in readme
     assert "drains already-admitted POSTs for at most ten seconds" in readme
     assert "A pre-endpoint, offline, broken, uninstalled, manual" in readme
-    assert "Verified on 2026-09-01" in readme
-    assert "Windows relaunch remains unverified" in readme
+    assert "supervisor recovery after exit `75` was verified on macOS" in readme
+    assert "Recovery on Linux remains unverified" in readme
+    assert "Windows can render a Task Scheduler definition" in readme
+    assert (
+        "Service activation refuses before changing files or invoking Task Scheduler" in readme
+    )
     assert "polls health at most 45 times over 90 seconds" in adoption
     assert "does not retry an indeterminate POST" in adoption
-    assert "Verified on 2026-09-01" in adoption
+    assert "Installed-supervisor recovery after exit `75` was verified on macOS" in adoption
+    assert "Recovery on Linux remains unverified" in adoption
+    assert "activation refuses before changing files or invoking Task Scheduler" in adoption
     assert "Reopening the unmarked bookmark is a new direct user action" in adoption
 
 
