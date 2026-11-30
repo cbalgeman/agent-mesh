@@ -83,15 +83,46 @@ pytestmark_posix = pytest.mark.skipif(
 
 @pytestmark_posix
 def test_view_one_local_document_without_grant_or_storage(tmp_path: Path) -> None:
-    root = tmp_path.resolve() / "Local notes"
-    root.mkdir()
-    note = root / "Résumé [draft].md"
+    root = tmp_path.resolve() / ".Local notes" / "draft..folder"
+    root.mkdir(parents=True)
+    note = root / "Résumé [draft]..v2.MD"
     note.write_text("review text\n", encoding="utf-8")
-    selected = viewer.view_document_path(note)
+    selected = viewer.view_document_path(str(note))
     assert selected["read"]["content"] == "review text\n"
     assert selected["document"]["physical_path"] == str(note)
+    assert selected["document"]["title"] == note.name
     assert selected["view_only"] and not selected["indexed"]
     assert list(root.iterdir()) == [note]
+
+
+@pytestmark_posix
+def test_view_one_document_with_search_only_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search = getattr(os, "O_SEARCH", None)
+    path_only = getattr(os, "O_PATH", None)
+    if os.geteuid() == 0 or (search is None and path_only is None):
+        pytest.skip("requires a non-root user and a search-only directory descriptor")
+    if path_only is None:
+        # Exercise selection of the fallback with the host's search descriptor.
+        monkeypatch.setattr(os, "O_PATH", search, raising=False)
+        monkeypatch.delattr(os, "O_SEARCH")
+
+    ancestor = tmp_path.resolve() / "search only"
+    folder = ancestor / "Local notes"
+    folder.mkdir(parents=True)
+    note = folder / "draft.txt"
+    note.write_text("review text\n", encoding="utf-8")
+    ancestor.chmod(0o100)
+    try:
+        with pytest.raises(PermissionError):
+            os.listdir(ancestor)
+        result = viewer.view_document_path(note)
+        assert result["read"]["content"] == "review text\n"
+        assert result["document"]["physical_path"] == str(note)
+        assert result["view_only"] and not result["indexed"]
+    finally:
+        ancestor.chmod(0o700)
 
 
 @pytestmark_posix

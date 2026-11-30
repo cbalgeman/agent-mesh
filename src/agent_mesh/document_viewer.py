@@ -39,6 +39,19 @@ def _local_component(value: str) -> str:
     return name
 
 
+def _selected_child(parent_prefix: str, component: str) -> tuple[str, str]:
+    """Bind one unchanged filename to the lexical path of the open parent."""
+    # The root prefix starts at "/" and subsequent prefixes come only from
+    # children visited through the corresponding no-follow directory fd.
+    candidate = os.path.normpath(os.path.join(parent_prefix, component))
+    if not candidate.startswith(parent_prefix):
+        raise OSError(errno.EINVAL, "The selected path left its parent directory")
+    name = _local_component(candidate[len(parent_prefix):])
+    if name != component:
+        raise OSError(errno.EINVAL, "The selected filename changed during normalization")
+    return name, candidate + "/"
+
+
 def _selected_path(path: str | Path) -> tuple[str, tuple[str, ...], str]:
     if not isinstance(path, (str, Path)):
         raise ExplicitDocumentViewError("invalid_path", "Select one absolute local file path.")
@@ -83,8 +96,7 @@ def _verify_open_chain(chain: list[tuple[int, str, int]], file_fd: int) -> None:
     # Check upward last as well: replacing an ancestor while the leaf is being
     # verified must not make an orphaned descriptor look like the live path.
     for sequence in (chain, reversed(chain)):
-        for parent_fd, component, child_fd in sequence:
-            name = _local_component(component)
+        for parent_fd, name, child_fd in sequence:
             named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             opened = os.fstat(child_fd)
             if _identity(named) != _identity(opened):
@@ -112,15 +124,16 @@ def view_document_path(path: str | Path) -> dict[str, object]:
         )
     cloexec = getattr(os, "O_CLOEXEC", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
-    search = getattr(os, "O_SEARCH", os.O_RDONLY)
+    search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
     chain: list[tuple[int, str, int]] = []
     selected: os.stat_result | None = None
     try:
         with ExitStack() as opened:
             parent_fd = os.open("/", search | directory | cloexec)
             opened.callback(os.close, parent_fd)
+            parent_prefix = "/"
             for index, component in enumerate(parts):
-                name = _local_component(component)
+                name, parent_prefix = _selected_child(parent_prefix, component)
                 leaf = index == len(parts) - 1
                 flags = nofollow | cloexec
                 if leaf:
