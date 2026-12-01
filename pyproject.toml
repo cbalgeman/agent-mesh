@@ -33,7 +33,7 @@ Changelog = "https://github.com/cbalgeman/agent-mesh/blob/main/CHANGELOG.md"
 mcp = ["mcp==2.2.0", "jsonschema>=4.25,<5"]
 test = [
     "pytest>=7",
-    "ruff==0.16.6",
+    "ruff==0.17.6",
 ]
 
 [project.scripts]
