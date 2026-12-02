@@ -30,7 +30,7 @@ Issues = "https://github.com/cbalgeman/agent-mesh/issues"
 Changelog = "https://github.com/cbalgeman/agent-mesh/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-mcp = ["mcp==2.2.0", "jsonschema>=4.25,<5"]
+mcp = ["mcp==2.3.0", "jsonschema>=4.25,<5"]
 test = [
     "pytest>=7",
     "ruff==0.16.6",
